@@ -132,6 +132,9 @@ class ReviewItem(Base):
     source_text: Mapped[list] = mapped_column(
         JSON, nullable=False, comment="命中的源配置行文本列表"
     )
+    target_text: Mapped[list] = mapped_column(
+        JSON, nullable=False, comment="目标侧命令文本列表；暂与 source_text 一致"
+    )
     original_tone: Mapped[str] = mapped_column(String(16), nullable=False)
     type: Mapped[ReviewItemType] = mapped_column(
         SAEnum(
@@ -153,6 +156,12 @@ class ReviewItem(Base):
         server_default=ReviewStatus.pending.value,
         index=True,
         comment="处置状态：pending=未处理, accepted=已接受, rejected=已拒绝",
+    )
+    messages: Mapped[list] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        comment="类型对应的说明文案列表（物化时按类型生成）",
     )
     entities_id: Mapped[list | None] = mapped_column(
         JSON,

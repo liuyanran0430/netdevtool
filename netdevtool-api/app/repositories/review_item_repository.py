@@ -8,15 +8,23 @@ from sqlalchemy import case, func, select
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.orm import Session, aliased
 
-from app.models import Device, ReviewItem, ReviewItemType, ReviewStatus
+from app.models import (
+    Device,
+    ReviewItem,
+    ReviewItemType,
+    ReviewStatus,
+    SupplementCandidate,
+)
 
 UPSERT_COLUMNS = (
     "request_id",
     "src_dev_id",
     "dest_dev_id",
     "source_text",
+    "target_text",
     "original_tone",
     "type",
+    "messages",
     "entities_id",
     "created_at",
 )
@@ -32,6 +40,15 @@ _TONE_ORDER = case(
 class ReviewItemRepository:
     def __init__(self, db: Session) -> None:
         self.db = db
+
+    def get_by_hash(self, *, user_id: int, item_hash: str) -> ReviewItem | None:
+        """按稳定段标识取单个审核条目。"""
+        return self.db.scalar(
+            select(ReviewItem).where(
+                ReviewItem.user_id == user_id,
+                ReviewItem.item_hash == item_hash,
+            )
+        )
 
     def upsert_many(self, rows: list[dict]) -> None:
         """按 (user_id, item_hash) 批量覆盖写入，单条 SQL 完成。"""
@@ -126,6 +143,24 @@ class ReviewItemRepository:
             .limit(limit)
         )
         return list(self.db.execute(stmt).all())
+
+    def latest_candidates(self, item_ids: list[int]) -> dict[int, SupplementCandidate]:
+        """按条目取最近一次生成候选的记录（无记录的条目不在返回中）。"""
+        if not item_ids:
+            return {}
+        rows = self.db.scalars(
+            select(SupplementCandidate)
+            .where(SupplementCandidate.review_item_id.in_(item_ids))
+            .order_by(
+                SupplementCandidate.created_at.desc(),
+                SupplementCandidate.id.desc(),
+            )
+        ).all()
+        latest: dict[int, SupplementCandidate] = {}
+        for record in rows:
+            if record.review_item_id not in latest:
+                latest[record.review_item_id] = record
+        return latest
 
     def stats(self, user_id: int) -> dict[ReviewStatus, int]:
         """按处置状态统计全部条目。"""

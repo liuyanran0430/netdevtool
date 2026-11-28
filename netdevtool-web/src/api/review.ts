@@ -11,14 +11,33 @@ export type ReviewDecisionAction = 'accept' | 'edit' | 'skip'
 export type ReviewItemType = 'unknown_source' | 'missing_target_impl' | 'unverified_impl'
 
 /** 后端物化的待审条目：段信息 + 设备档案关联的厂商型号。 */
+/** 候选依据中引用的证据块（与 [证据N] 编号对齐）。 */
+export interface CandidateEvidenceDto {
+  no: number
+  file_name: string
+  section: string
+  score: number
+  text: string
+}
+
 export interface ReviewItemDto {
   item_hash: string
   request_id: string
   type: ReviewItemType
   status: 'pending' | 'accepted' | 'rejected'
   source_text: string[]
+  target_text: string[]
   original_tone: string
+  messages: string[]
   entities_id: string[] | null
+  candidate_status: 'pending' | 'processing' | 'successed' | 'failed' | null
+  /** 最近一次 successed 候选的摘要（初始渲染展示依据等） */
+  candidate: {
+    pre_commands: string[]
+    view_path: string[]
+    reasoning: string
+    evidences: CandidateEvidenceDto[]
+  } | null
   source_vendor: string
   source_model: string
   target_vendor: string
@@ -59,17 +78,6 @@ export interface ReviewItemsQuery {
 }
 
 /* ---------------------------- 审核记录（演示数据） ---------------------------- */
-
-/** 审核条目关联的最近一次 AI 候选。 */
-export interface ReviewCandidateDto {
-  id: number
-  status: 'pending' | 'passed' | 'failed' | 'accepted' | 'rejected'
-  command: string | null
-  views: string[]
-  reasoning: string | null
-  passed: boolean
-  created_at: string
-}
 
 /** 后端持久化的审核处置结果（演示）。 */
 export interface ReviewDecisionDto {
@@ -143,6 +151,26 @@ export async function listReviewItems(
   })
   if (!response.ok) throw await toRequestError(response, '加载待审核条目')
   return (await response.json()) as ReviewItemsPageDto
+}
+
+/** 为审核条目生成目标厂商候选命令段（两步 LLM，可能较慢），返回回写后的条目。 */
+export async function generateCandidate(itemHash: string): Promise<ReviewItemDto> {
+  const response = await fetch(
+    `${API_BASE}/api/v1/review/items/${encodeURIComponent(itemHash)}/candidate`,
+    { method: 'POST', headers: authHeaders() },
+  )
+  if (!response.ok) throw await toRequestError(response, '生成候选失败')
+  return (await response.json()) as ReviewItemDto
+}
+
+/** 读取单个审核条目（生成失败后刷新"候选失败"标签用）。 */
+export async function fetchReviewItem(itemHash: string): Promise<ReviewItemDto> {
+  const response = await fetch(
+    `${API_BASE}/api/v1/review/items/${encodeURIComponent(itemHash)}`,
+    { headers: authHeaders() },
+  )
+  if (!response.ok) throw await toRequestError(response, '加载审核条目失败')
+  return (await response.json()) as ReviewItemDto
 }
 
 /** 检查点快照接口已下线，返回空列表。 */

@@ -410,6 +410,25 @@ class ChatFeedbackOut(APIModel):
 # ---------------------------- 审核条目 ----------------------------
 
 
+class CandidateEvidenceOut(BaseModel):
+    """候选依据中引用的证据块（与 [证据N] 编号对齐）。"""
+
+    no: int
+    file_name: str = ""
+    section: str = ""
+    score: float = 0.0
+    text: str = ""
+
+
+class ReviewItemCandidateOut(BaseModel):
+    """条目最近一次成功生成的候选摘要（供初始渲染展示依据等）。"""
+
+    pre_commands: list[str] = Field(default_factory=list)
+    view_path: list[str] = Field(default_factory=list)
+    reasoning: str = ""
+    evidences: list[CandidateEvidenceOut] = Field(default_factory=list)
+
+
 class ReviewItemOut(APIModel):
     """审核条目出参：物化段信息，设备名凭设备档案关联现取。"""
 
@@ -418,12 +437,32 @@ class ReviewItemOut(APIModel):
     type: str
     status: str
     source_text: list[str]
+    target_text: list[str]
     original_tone: str
+    messages: list[str] = Field(default_factory=list)
     entities_id: list[str] | None = None
+    candidate_status: str | None = None
+    candidate: ReviewItemCandidateOut | None = None
     source_vendor: str
     source_model: str
     target_vendor: str
     target_model: str
+    created_at: datetime
+
+
+class ReviewCandidateOut(BaseModel):
+    """生成候选出参：源命令解析与目标厂商命令草稿。"""
+
+    id: int
+    item_hash: str
+    status: str
+    description: str | None = None
+    source_lines: list[str] | None = None
+    notes: str | None = None
+    target_lines: list[str] | None = None
+    pre_commands: list[str] | None = None
+    view_path: list[str] | None = None
+    reasoning: str | None = None
     created_at: datetime
 
 

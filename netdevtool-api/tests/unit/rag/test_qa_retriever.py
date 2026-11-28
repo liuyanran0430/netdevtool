@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
-from qdrant_client.models import ScoredPoint
+from qdrant_client.models import IsEmptyCondition, ScoredPoint
 
 from app.models import (
     KnowledgeBaseIndexingMode,
@@ -111,11 +111,11 @@ def test_rerank_failure_degrades_to_rrf_without_discarding_evidence(
     assert result.top_score > 0
 
 
-def test_vendor_mismatch_returns_filtered_out_without_rerank(
+def test_vendor_filter_is_pushed_into_qdrant_query(
     db: MagicMock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = use_retrieval(monkeypatch, db)
-    store.search_dense.return_value = [point(vendor="h3c")]
+    store.search_dense.return_value = []
     store.search_sparse.return_value = []
     monkeypatch.setattr(
         qa_retriever, "encode_dense", Mock(return_value=([[0.1, 0.2]], "fake"))
@@ -127,10 +127,24 @@ def test_vendor_mismatch_returns_filtered_out_without_rerank(
         db, query="接口配置", mode="command", vendor="huawei"
     )
 
-    assert result.trace["status"] == "filtered_out"
-    assert result.trace["reason"] == "vendor_mismatch"
+    # 厂商过滤在 Qdrant 阶段完成：条件包含本厂商匹配或未标注厂商
+    assert result.trace["status"] == "no_recall"
     assert result.evidences == []
     rerank.assert_not_called()
+    filter_arg = store.search_dense.call_args.kwargs["query_filter"]
+    should = filter_arg.should or []
+    vendor_match = [
+        item
+        for item in should
+        if getattr(item, "match", None) and item.match.value == "huawei"
+    ]
+    vendor_empty = [
+        item
+        for item in should
+        if isinstance(item, IsEmptyCondition) and item.is_empty.key == "metadata.vendor"
+    ]
+    assert len(vendor_match) == 1
+    assert len(vendor_empty) == 1
 
 
 def test_rerank_threshold_can_remove_all_evidence(

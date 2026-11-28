@@ -15,27 +15,126 @@ import hashlib
 import json
 import logging
 import math
+import re
 
 from sqlalchemy.orm import Session
 
-from app.models import Device, ReviewItem, ReviewItemType, ReviewStatus, TranslationTask
+from app.models import (
+    CandidateStatus,
+    Device,
+    ReviewItem,
+    ReviewItemType,
+    ReviewStatus,
+    TranslationTask,
+)
 from app.repositories.review_item_repository import ReviewItemRepository
 from app.schemas import (
+    CandidateEvidenceOut,
+    ReviewItemCandidateOut,
     ReviewItemOut,
     ReviewItemsPageOut,
     ReviewStatsOut,
     ReviewTargetOptionOut,
     TranslationResult,
 )
+from app.translate_rule import get_registry
+from app.translate_rule.models import split_optional_chunks
 from app.translate_rule.parser import ParsedLine
 
 logger = logging.getLogger(__name__)
+
+
+def _candidate_brief(record) -> "ReviewItemCandidateOut | None":
+    """最近一次候选记录为 successed 时，解析 response_json 生成展示摘要。"""
+    if record is None or record.status != CandidateStatus.successed:
+        return None
+    try:
+        payload = json.loads(record.response_json or "{}")
+    except ValueError:
+        payload = {}
+    # 证据块来自 request_json 的结构化留存（存量记录无此字段则为空）
+    try:
+        request = json.loads(record.request_json or "{}")
+    except ValueError:
+        request = {}
+    evidences = [
+        CandidateEvidenceOut(
+            no=int(item.get("no") or 0),
+            file_name=str(item.get("file_name") or ""),
+            section=str(item.get("section") or ""),
+            score=float(item.get("score") or 0.0),
+            text=str(item.get("text") or ""),
+        )
+        for item in request.get("step2_evidences") or []
+        if isinstance(item, dict)
+    ]
+    return ReviewItemCandidateOut(
+        pre_commands=list(payload.get("pre_commands") or []),
+        view_path=list(payload.get("view_path") or []),
+        reasoning=str(payload.get("reasoning") or ""),
+        evidences=evidences,
+    )
 
 # 目标侧告警码 → 审核条目类型
 _TYPE_BY_CODE = {
     "unsupported_entity": ReviewItemType.missing_target_impl,
     "unverified_impl": ReviewItemType.unverified_impl,
 }
+
+# 条目类型 → 说明文案（前端不再维护映射，直接展示 messages）
+_TYPE_MESSAGES: dict[ReviewItemType, str] = {
+    ReviewItemType.unknown_source: "未识别命令，保持原样输出，需要人工确认",
+    ReviewItemType.missing_target_impl: "目标厂商缺少该实体的实现，建议沉淀补充规则",
+    ReviewItemType.unverified_impl: "目标侧实现未经验证",
+}
+
+
+def _templatize(texts: list[str], params: dict[str, str]) -> list[str]:
+    """把命令行中的参数值替换为 {参数名} 占位符。
+
+    按取值长度降序替换；参数值前后不得是单词字符或点号，避免误伤子串
+    （如参数值 1 不会命中 100 中的 1）。
+    """
+    if not params:
+        return list(texts)
+    replacements = sorted(
+        ((value, name) for name, value in params.items() if value),
+        key=lambda pair: len(pair[0]),
+        reverse=True,
+    )
+    result: list[str] = []
+    for text in texts:
+        for value, name in replacements:
+            text = re.sub(
+                r"(?<![\w.])" + re.escape(value) + r"(?![\w.])",
+                f"{{{name}}}",
+                text,
+            )
+        result.append(text)
+    return result
+
+
+def _target_templates(
+    registry, entity_id: str, vendor_key: str, device_type: str
+) -> list[str]:
+    """目标厂商 yaml 中该实体的命令行模板，保留 {参数名} 占位符。
+
+    去掉可选片段 `[ ... ]` 的方括号；无实现或未提供 segments 时返回空。
+    """
+    impl = registry.resolve(vendor_key, device_type, entity_id)
+    if impl is None or not impl.supported:
+        return []
+    templates: list[str] = []
+    for segment in impl.segments:
+        for line in segment.lines:
+            try:
+                chunks = split_optional_chunks(line.text)
+            except ValueError:
+                chunks = [(line.text, False)]
+            text = " ".join(text for text, _optional in chunks)
+            if text:
+                templates.append(text)
+    return templates
 
 
 def build_item_hash(
@@ -77,6 +176,18 @@ def materialize_task_items(
             source_to_target.setdefault(src_no, []).append(index)
 
     entity_by_id = {entity.id: entity for entity in result.entities}
+
+    # 源行号 → 解析行：实体段写入时直接取行自带实体的参数还原 {参数名}
+    lines_by_no = {line.no: line for line in parsed_lines}
+
+    # 目标厂商档案：实体段写入时按 yaml 生成目标命令行模板
+    registry = get_registry()
+    target_vendor_key: str | None = None
+    target_device_type: str | None = None
+    if target_device is not None and target_device.vendor_en:
+        target_vendor_key = target_device.vendor_en.strip().lower()
+        target_device_type = target_device.device_type.value
+
     rows: list[dict] = []
     seen: set[str] = set()
 
@@ -94,7 +205,30 @@ def materialize_task_items(
         ]
         if not texts:
             return
-        item_hash = build_item_hash(src_dev_id, dest_dev_id, texts)
+        # 命中实体的段：source_text 取行自带实体的参数还原 {参数名}
+        stored_texts = texts
+        if entities_id:
+            entity_id = entities_id[0]
+            for no in ordered:
+                line = lines_by_no.get(no)
+                if (
+                    line is not None
+                    and line.entity is not None
+                    and line.entity.entity_id == entity_id
+                ):
+                    stored_texts = _templatize(texts, line.entity.params)
+                    break
+        # target_text 默认与参数化后的源文本一致；
+        # 目标厂商存在该实体的 yaml 实现时，改用其命令行模板
+        target_texts = stored_texts
+        if entities_id and target_vendor_key and target_device_type:
+            templates = _target_templates(
+                registry, entities_id[0], target_vendor_key, target_device_type
+            )
+            if templates:
+                target_texts = templates
+        # 哈希按参数化后的文本计算，与存储内容口径一致
+        item_hash = build_item_hash(src_dev_id, dest_dev_id, stored_texts)
         if item_hash in seen:
             return
         seen.add(item_hash)
@@ -109,10 +243,12 @@ def materialize_task_items(
                 "request_id": task.request_id,
                 "src_dev_id": src_dev_id,
                 "dest_dev_id": dest_dev_id,
-                "source_text": texts,
+                "source_text": stored_texts,
+                "target_text": target_texts,
                 "original_tone": original_tone,
                 "type": item_type,
                 "status": ReviewStatus.pending,
+                "messages": [_TYPE_MESSAGES[item_type]],
                 "entities_id": entities_id,
                 "created_at": task.created_at,
             }
@@ -191,6 +327,10 @@ def list_items_page(
         limit=page_size,
     )
 
+    latest_records = repository.latest_candidates(
+        [item.id for item, *_ in rows]
+    )
+
     items = [
         ReviewItemOut(
             item_hash=item.item_hash,
@@ -198,8 +338,16 @@ def list_items_page(
             type=item.type.value,
             status=item.status.value,
             source_text=list(item.source_text or []),
+            target_text=list(item.target_text or []),
             original_tone=item.original_tone,
+            messages=list(item.messages or []),
             entities_id=list(item.entities_id or []) or None,
+            candidate_status=(
+                latest_records[item.id].status.value
+                if item.id in latest_records
+                else None
+            ),
+            candidate=_candidate_brief(latest_records.get(item.id)),
             source_vendor=source_vendor,
             source_model=source_model,
             target_vendor=target_vendor,
@@ -225,4 +373,35 @@ def list_items_page(
             for vendor, model in repository.list_target_options(user_id)
         ],
         type_options=repository.list_type_options(user_id),
+    )
+
+
+def get_item(db: Session, *, user_id: int, item_hash: str) -> ReviewItemOut | None:
+    """读取单个审核条目（含最近一次候选状态），供前端局部刷新。"""
+    repository = ReviewItemRepository(db)
+    item = repository.get_by_hash(user_id=user_id, item_hash=item_hash)
+    if item is None:
+        return None
+    candidate_status = repository.latest_candidates([item.id]).get(item.id)
+    source_device = db.get(Device, item.src_dev_id) if item.src_dev_id else None
+    target_device = db.get(Device, item.dest_dev_id) if item.dest_dev_id else None
+    return ReviewItemOut(
+        item_hash=item.item_hash,
+        request_id=item.request_id,
+        type=item.type.value,
+        status=item.status.value,
+        source_text=list(item.source_text or []),
+        target_text=list(item.target_text or []),
+        original_tone=item.original_tone,
+        messages=list(item.messages or []),
+        entities_id=list(item.entities_id or []) or None,
+        candidate_status=(
+            candidate_status.status.value if candidate_status else None
+        ),
+        candidate=_candidate_brief(candidate_status),
+        source_vendor=source_device.vendor if source_device else "",
+        source_model=source_device.model if source_device else "",
+        target_vendor=target_device.vendor if target_device else "",
+        target_model=target_device.model if target_device else "",
+        created_at=item.created_at,
     )

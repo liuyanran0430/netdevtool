@@ -16,11 +16,9 @@ from app.models.chat import (
 )
 from app.models.device import Device, DeviceType
 from app.models.gap import (
-    KnowledgeGap,
-    KnowledgeGapKind,
-    KnowledgeGapStatus,
+    CandidateStatus,
+    Supplement,
     SupplementCandidate,
-    SupplementCandidateStatus,
 )
 from app.models.knowledge import (
     KnowledgeBase,
@@ -62,9 +60,9 @@ __all__ = [
     "KnowledgeDocumentFileType",
     "KnowledgeDocumentStatus",
     "KnowledgeDocumentStage",
-    "KnowledgeGap",
-    "KnowledgeGapKind",
-    "KnowledgeGapStatus",
+    "CandidateStatus",
+    "Supplement",
+    "SupplementCandidate",
     "KnowledgeBaseChunkingMode",
     "KnowledgeBaseIndexingMode",
     "KnowledgeBaseRetrievalMode",

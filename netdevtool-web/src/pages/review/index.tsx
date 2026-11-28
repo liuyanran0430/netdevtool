@@ -6,6 +6,7 @@ import {
   listReviewDecisionSnapshots,
   listReviewItems,
   type ReviewDecisionAction,
+  type ReviewItemDto,
   type ReviewItemType,
   type ReviewItemsPageDto,
 } from '../../api/review'
@@ -117,6 +118,20 @@ export function ReviewPage() {
     submitDecision(item, 'edit', { decided_text: text })
 
   const applySkip = (item: ReviewItem) => submitDecision(item, 'skip')
+
+  // 生成候选后只更新对应条目，不刷新整页
+  const refreshItem = useCallback((dto: ReviewItemDto) => {
+    setData((previous) =>
+      previous
+        ? {
+            ...previous,
+            items: previous.items.map((it) =>
+              it.item_hash === dto.item_hash ? dto : it,
+            ),
+          }
+        : previous,
+    )
+  }, [])
 
   const toggleSelect = (key: string, checked: boolean) => {
     setSelected((previous) => {
@@ -310,6 +325,7 @@ export function ReviewPage() {
                   onAccept={() => applyAccept(item)}
                   onEditAccept={(text) => applyEdit(item, text)}
                   onSkip={() => applySkip(item)}
+                  onItemUpdated={refreshItem}
                 />
               ))}
         </section>

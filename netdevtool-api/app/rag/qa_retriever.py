@@ -9,7 +9,14 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from qdrant_client.models import FieldCondition, Filter, MatchValue, ScoredPoint
+from qdrant_client.models import (
+    FieldCondition,
+    Filter,
+    IsEmptyCondition,
+    MatchValue,
+    PayloadField,
+    ScoredPoint,
+)
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -105,13 +112,6 @@ def _sparse_enabled(base: KnowledgeBase) -> bool:
     )
 
 
-def _vendor(payload: dict[str, Any]) -> str:
-    metadata = payload.get("metadata") or {}
-    if not isinstance(metadata, dict):
-        return ""
-    return str(metadata.get("vendor") or "")
-
-
 def _merge_rrf(
     dense_recalls: list[_Recall],
     sparse_recalls: list[_Recall],
@@ -154,8 +154,12 @@ def retrieve_for_qa(
     mode: str,
     vendor: str | None = None,
     trace_id: str | None = None,
+    current_only: bool = False,
 ) -> QaRetrievalResult:
-    """按意图类型检索问答证据；无知识库时返回空结果。"""
+    """按意图类型检索问答证据；无知识库时返回空结果。
+
+    `current_only=True` 时只召回 metadata.status=current 的文档版本。
+    """
     allowed_types = MODE_KB_TYPES.get(
         mode, MODE_KB_TYPES[ChatQuestionMode.knowledge.value]
     )
@@ -191,9 +195,22 @@ def retrieve_for_qa(
     sparse_recalls: list[_Recall] = []
     visited: list[int] = []
     for base in targets:
-        filter_ = Filter(
-            must=[FieldCondition(key="kb_id", match=MatchValue(value=base.id))]
-        )
+        must = [FieldCondition(key="kb_id", match=MatchValue(value=base.id))]
+        if current_only:
+            must.append(
+                FieldCondition(
+                    key="metadata.status", match=MatchValue(value="current")
+                )
+            )
+        # 厂商过滤前移到 Qdrant Filter：本厂商或未标注厂商的 chunk 都可召回，
+        # 避免特定厂商内容被其他厂商文档挤出召回窗口
+        should = None
+        if vendor and vendor != "all":
+            should = [
+                FieldCondition(key="metadata.vendor", match=MatchValue(value=vendor)),
+                IsEmptyCondition(is_empty=PayloadField(key="metadata.vendor")),
+            ]
+        filter_ = Filter(must=must, should=should)
         try:
             with QdrantStore(base.vector_store_name) as store:
                 if dense_vector is not None and _dense_enabled(base):
@@ -249,26 +266,19 @@ def retrieve_for_qa(
             fused.extend(_merge_rrf(kb_dense, kb_sparse, weights[base.id]))
     fused.sort(key=lambda item: item.score, reverse=True)
     trace["semantic_weights"] = {str(kb_id): weight for kb_id, weight in weights.items()}
-
-    filtered = [
-        recall
-        for recall in fused
-        if not vendor
-        or vendor == "all"
-        or _vendor(recall.point.payload or {}) in {"", vendor}
-    ][: _RECALL_LIMIT]
-    trace["fused_count"] = len(filtered)
-    if not filtered:
-        trace.update(status="filtered_out", reason="vendor_mismatch")
+    # 厂商过滤已在 Qdrant Filter 完成，这里不再后置过滤
+    trace["fused_count"] = len(fused)
+    if not fused:
+        trace.update(status="no_recall", reason="no_matching_chunks")
         return QaRetrievalResult(trace=trace)
 
     # 检索条数与阈值一律以知识库配置为准
-    top_k = max(1, min(max(int(base.hybrid_top_k) for base in targets), len(filtered)))
+    top_k = max(1, min(max(int(base.hybrid_top_k) for base in targets), len(fused)))
     thresholds = {base.id: float(base.hybrid_score_threshold) for base in targets}
     try:
         scores = rerank_documents(
             query=retrieval_query,
-            documents=[item.text[:_RERANK_DOCUMENT_MAX_CHARS] for item in filtered],
+            documents=[item.text[:_RERANK_DOCUMENT_MAX_CHARS] for item in fused],
             top_n=top_k,
             biz_type="chat_messages",
             trace_id=trace_id,
@@ -276,7 +286,7 @@ def retrieve_for_qa(
         selected = [
             item
             for item in scores
-            if item.score >= thresholds[filtered[item.index].kb_id]
+            if item.score >= thresholds[fused[item.index].kb_id]
         ][:top_k]
         trace.update(
             status="reranked",
@@ -284,7 +294,7 @@ def retrieve_for_qa(
             rerank_top=scores[0].score if scores else 0.0,
         )
         evidences = dedupe_evidences(
-            [_evidence(filtered[item.index], item.score) for item in selected]
+            [_evidence(fused[item.index], item.score) for item in selected]
         )
         top_score = float(scores[0].score) if scores else 0.0
         if not evidences:
@@ -294,7 +304,7 @@ def retrieve_for_qa(
         # Rerank 未配置或失败：退化为加权 RRF 排序，分数不可与阈值直接比较
         trace.update(status="rerank_degraded", rerank_error=str(exc)[:300])
         evidences = dedupe_evidences(
-            [_evidence(item, item.score) for item in filtered[:top_k]]
+            [_evidence(item, item.score) for item in fused[:top_k]]
         )
         return QaRetrievalResult(
             evidences=evidences,

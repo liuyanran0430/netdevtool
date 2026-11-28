@@ -1,5 +1,6 @@
 """审核条目物化：未识别段聚合与目标侧实体段写入。"""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,7 +15,7 @@ from app.schemas import (
     TranslationWarning,
 )
 from app.services import review_item_service
-from app.translate_rule.parser import ParsedLine
+from app.translate_rule.parser import ParsedEntity, ParsedLine
 
 
 def repository(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
@@ -111,6 +112,88 @@ def test_materialize_entity_segment_from_target_warning(
     assert len(entity_rows) == 1
     assert entity_rows[0]["type"] == ReviewItemType.missing_target_impl
     assert entity_rows[0]["source_text"] == ["ospf 100"]
+
+
+def test_materialize_entity_segment_templatizes_params(
+    db: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = repository(monkeypatch)
+    result = make_result(
+        warnings=[
+            TranslationWarning(
+                entity_id="ospf", no=[5], message="目标无实现", code="unsupported_entity"
+            ),
+        ]
+    )
+    parsed = make_parsed()
+    parsed[4].entity = ParsedEntity(
+        entity_id="ospf",
+        params={"process_id": "100", "router_id": "1.1.1.1"},
+        view=None,
+        source_nos=[5],
+        command_nos=[5],
+    )
+
+    review_item_service.materialize_task_items(db, make_task(), result, parsed)
+
+    # 命中实体的段：参数值还原为 {参数名}；未出现的参数值不误伤其他数字
+    rows = repo.upsert_many.call_args.args[0]
+    entity_rows = [row for row in rows if row["entities_id"] == ["ospf"]]
+    assert entity_rows[0]["source_text"] == ["ospf {process_id}"]
+    assert entity_rows[0]["target_text"] == ["ospf {process_id}"]
+
+
+def test_materialize_entity_segment_target_text_from_yaml(
+    db: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = repository(monkeypatch)
+    result = make_result(
+        warnings=[
+            TranslationWarning(
+                entity_id="ospf", no=[5], message="未验证", code="unverified_impl"
+            ),
+        ]
+    )
+    parsed = make_parsed()
+    parsed[4].entity = ParsedEntity(
+        entity_id="ospf",
+        params={"process_id": "100"},
+        view=None,
+        source_nos=[5],
+        command_nos=[5],
+    )
+
+    # 目标厂商存在该实体的 yaml 实现
+    line = MagicMock()
+    line.text = "ospf {process_id} [router-id {router_id}]"
+    segment = MagicMock()
+    segment.lines = [line]
+    impl = MagicMock()
+    impl.supported = True
+    impl.segments = [segment]
+    monkeypatch.setattr(
+        review_item_service,
+        "get_registry",
+        lambda: SimpleNamespace(
+            resolve=lambda vendor, device_type, entity_id: impl
+            if (vendor, device_type, entity_id) == ("h3c", "switch", "ospf")
+            else None
+        ),
+    )
+    target_device = MagicMock()
+    target_device.id = 3
+    target_device.vendor_en = "H3C"
+    target_device.device_type.value = "switch"
+
+    review_item_service.materialize_task_items(
+        db, make_task(), result, parsed, target_device=target_device
+    )
+
+    # target_text 来自目标厂商 yaml 模板，去掉可选片段方括号
+    rows = repo.upsert_many.call_args.args[0]
+    entity_rows = [row for row in rows if row["entities_id"] == ["ospf"]]
+    assert entity_rows[0]["source_text"] == ["ospf {process_id}"]
+    assert entity_rows[0]["target_text"] == ["ospf {process_id} router-id {router_id}"]
 
 
 def test_materialize_dedupes_by_item_hash_within_task(
