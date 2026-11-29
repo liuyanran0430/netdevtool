@@ -1,0 +1,39 @@
+id: ext_monitor_link_group
+description: 创建Monitor Link组并配置上下行链路
+source:
+  vendor: huawei
+  device_type: switch
+  view_path:
+  - monitor-link group {group_id}
+  command:
+  - port {interface_name} uplink
+  - port {interface_name} downlink {downlink_id}
+  parameters:
+    downlink_id:
+      type: string
+      required: true
+    group_id:
+      type: string
+      required: true
+    interface_name:
+      type: string
+      required: true
+target:
+  vendor: zte
+  device_type: switch
+  view_path:
+  - linkage
+  command:
+  - group {group_id} uplink {interface_name}
+  - group {group_id} downlink {interface_name}
+  pre_commands: []
+origin: review_accept
+verified: true
+accepted_by: zxf
+accepted_at: '2026-11-29T22:21:01'
+uses: 0
+sources:
+- zx-02-2-接口.md：2 接口 > 2.7 LINKGROUP接口配置
+cases:
+- source: monitor-link group {group_id}
+  target: group {group_id} uplink {interface_name}
