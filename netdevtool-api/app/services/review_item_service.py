@@ -30,12 +30,20 @@ from app.models import (
 from app.repositories.review_item_repository import ReviewItemRepository
 from app.schemas import (
     CandidateEvidenceOut,
+    ReviewDecisionOut,
+    ReviewDecisionRecordOut,
+    ReviewDecisionsPageOut,
     ReviewItemCandidateOut,
     ReviewItemOut,
     ReviewItemsPageOut,
     ReviewStatsOut,
     ReviewTargetOptionOut,
     TranslationResult,
+)
+from app.services.supplement_writer import (
+    export_decision,
+    load_candidate_evidences,
+    remove_accepted_knowledge,
 )
 from app.translate_rule import get_registry
 from app.translate_rule.models import split_optional_chunks
@@ -117,8 +125,9 @@ def _templatize(texts: list[str], params: dict[str, str]) -> list[str]:
 def _target_templates(
     registry, entity_id: str, vendor_key: str, device_type: str
 ) -> list[str]:
-    """目标厂商 yaml 中该实体的命令行模板，保留 {参数名} 占位符。
+    """目标厂商 yaml 中该实体的命令段模板：视图命令在前，命令行按视图深度缩进。
 
+    与生成候选回写的 target_text 同约定（视图命令不缩进、每层视图缩进 2 空格）；
     去掉可选片段 `[ ... ]` 的方括号；无实现或未提供 segments 时返回空。
     """
     impl = registry.resolve(vendor_key, device_type, entity_id)
@@ -126,6 +135,9 @@ def _target_templates(
         return []
     templates: list[str] = []
     for segment in impl.segments:
+        view_path = list(segment.path or [])
+        indent = "  " * len(view_path)
+        templates.extend(view_path)
         for line in segment.lines:
             try:
                 chunks = split_optional_chunks(line.text)
@@ -133,7 +145,7 @@ def _target_templates(
                 chunks = [(line.text, False)]
             text = " ".join(text for text, _optional in chunks)
             if text:
-                templates.append(text)
+                templates.append(indent + text)
     return templates
 
 
@@ -376,6 +388,95 @@ def list_items_page(
     )
 
 
+def _export_accepted_knowledge(
+    db: Session,
+    repository: ReviewItemRepository,
+    item: ReviewItem,
+    *,
+    accepted_by: str | None,
+) -> str | None:
+    """采纳成功后回写补充知识库 yaml；失败返回说明文案，不阻断处置。"""
+    source_device = db.get(Device, item.src_dev_id) if item.src_dev_id else None
+    target_device = db.get(Device, item.dest_dev_id) if item.dest_dev_id else None
+    if source_device is None or target_device is None:
+        return None
+    record = repository.latest_candidates([item.id]).get(item.id)
+    evidences = load_candidate_evidences(record)
+    return export_decision(
+        item,
+        source_vendor=(source_device.vendor_en or "").strip().lower(),
+        source_device_type=source_device.device_type.value,
+        target_vendor=(target_device.vendor_en or "").strip().lower(),
+        target_device_type=target_device.device_type.value,
+        evidences=evidences,
+        accepted_by=accepted_by,
+    )
+
+
+def decide_item(
+    db: Session,
+    *,
+    user_id: int,
+    item_hash: str,
+    action: str,
+    source_text: list[str] | None = None,
+    target_text: list[str] | None = None,
+    candidate_id: int | None = None,
+    accepted_by: str | None = None,
+) -> ReviewDecisionOut:
+    """处置审核条目：双写 review_items.status 与 review_decisions 留痕。
+
+    action 取 accepted/rejected。采纳时可携带页面最新编辑：source_text/
+    target_text 先落库，再以落库后的 target_text 逐行作为 dest_text 留痕
+    （知识库回写也从 DB 文本反解）。撤销时按同一唯一键回写 pending 即可
+    回到待审列表。采纳后回写补充知识库 yaml，失败不阻断处置。
+    """
+    repository = ReviewItemRepository(db)
+    item = repository.get_by_hash(user_id=user_id, item_hash=item_hash)
+    if item is None:
+        raise LookupError("审核条目不存在")
+    status = ReviewStatus(action)
+    accepted = status == ReviewStatus.accepted
+    dest_lines: list[str] | None = None
+    if accepted:
+        if source_text is not None:
+            cleaned_source = [line for line in source_text if line.strip()]
+            if cleaned_source:
+                item.source_text = cleaned_source
+        if target_text is not None:
+            cleaned_target = [line for line in target_text if line.strip()]
+            if cleaned_target:
+                item.target_text = cleaned_target
+                dest_lines = cleaned_target
+    repository.upsert_decision(
+        user_id=user_id,
+        item_hash=item_hash,
+        action=status,
+        src_dev_id=item.src_dev_id,
+        dest_dev_id=item.dest_dev_id,
+        src_text=list(item.source_text or []),
+        dest_text=dest_lines,
+        candidate_id=candidate_id if accepted else None,
+    )
+    item.status = status
+    db.commit()
+    export_note = _export_accepted_knowledge(db, repository, item, accepted_by=accepted_by) if accepted else None
+    if export_note:
+        item.messages = list(item.messages or []) + [export_note]
+        db.commit()
+    out_item = get_item(db, user_id=user_id, item_hash=item_hash)
+    assert out_item is not None
+    status_counts = repository.stats(user_id)
+    return ReviewDecisionOut(
+        item=out_item,
+        stats=ReviewStatsOut(
+            pending=status_counts.get(ReviewStatus.pending, 0),
+            accepted=status_counts.get(ReviewStatus.accepted, 0),
+            rejected=status_counts.get(ReviewStatus.rejected, 0),
+        ),
+    )
+
+
 def get_item(db: Session, *, user_id: int, item_hash: str) -> ReviewItemOut | None:
     """读取单个审核条目（含最近一次候选状态），供前端局部刷新。"""
     repository = ReviewItemRepository(db)
@@ -405,3 +506,93 @@ def get_item(db: Session, *, user_id: int, item_hash: str) -> ReviewItemOut | No
         target_model=target_device.model if target_device else "",
         created_at=item.created_at,
     )
+
+
+def list_decision_history(
+    db: Session,
+    *,
+    user_id: int,
+    action: str | None = None,
+    keyword: str | None = None,
+    page: int = 1,
+    page_size: int = 10,
+) -> ReviewDecisionsPageOut:
+    """分页读取审核处置留痕（审核记录抽屉），按处置时间倒序。
+
+    action 取 accepted/rejected，缺省为全部；keyword 匹配条目源命令文本。
+    """
+    repository = ReviewItemRepository(db)
+    status = ReviewStatus(action) if action else None
+    rows, total = repository.list_decisions(
+        user_id=user_id,
+        action=status,
+        keyword=keyword or None,
+        offset=(page - 1) * page_size,
+        limit=page_size,
+    )
+    items = [
+        ReviewDecisionRecordOut(
+            item_hash=decision.item_hash,
+            action=decision.action.value,
+            src_text=[str(line) for line in (decision.src_text or [])],
+            dest_text=(
+                [str(line) for line in decision.dest_text] if decision.dest_text else None
+            ),
+            candidate_id=decision.candidate_id,
+            source_vendor=source_vendor,
+            source_model=source_model,
+            target_vendor=target_vendor,
+            target_model=target_model,
+            created_at=decision.created_at,
+            updated_at=decision.updated_at,
+        )
+        for decision, source_vendor, source_model, target_vendor, target_model in rows
+    ]
+    return ReviewDecisionsPageOut(items=items, total=total, page=page, page_size=page_size)
+
+
+def _device_keys(db: Session, item: ReviewItem) -> tuple[str, str, str, str]:
+    """条目关联的 (源厂商, 源 device_type, 目标厂商, 目标 device_type)。"""
+    source_device = db.get(Device, item.src_dev_id) if item.src_dev_id else None
+    target_device = db.get(Device, item.dest_dev_id) if item.dest_dev_id else None
+    return (
+        (source_device.vendor_en or "").strip().lower() if source_device else "",
+        source_device.device_type.value if source_device else "",
+        (target_device.vendor_en or "").strip().lower() if target_device else "",
+        target_device.device_type.value if target_device else "",
+    )
+
+
+def revoke_decision(db: Session, *, user_id: int, item_hash: str) -> ReviewItemOut:
+    """撤销审核处置：删除 review_decisions 记录，条目回到待审列表。
+
+    同时回滚采纳时产生的知识库变更：删除补充 yaml（unknown_source/
+    missing_target_impl）或把 vendors yaml 的 verified 翻转回 false
+    （unverified_impl）。回滚失败写入条目 messages，不阻断撤销。
+    """
+    repository = ReviewItemRepository(db)
+    item = repository.get_by_hash(user_id=user_id, item_hash=item_hash)
+    if item is None:
+        raise LookupError("审核条目不存在")
+    repository.delete_decision(user_id=user_id, item_hash=item_hash)
+    repository.reset_item_pending(user_id=user_id, item_hash=item_hash)
+    db.refresh(item)
+
+    source_vendor, source_device_type, target_vendor, target_device_type = _device_keys(
+        db, item
+    )
+    note = remove_accepted_knowledge(
+        item,
+        source_vendor=source_vendor,
+        source_device_type=source_device_type,
+        target_vendor=target_vendor,
+        target_device_type=target_device_type,
+    )
+    if note:
+        item.messages = [*(item.messages or []), note]
+        db.commit()
+        db.refresh(item)
+    out = get_item(db, user_id=user_id, item_hash=item_hash)
+    if out is None:  # 理论不可达（条目刚确认存在）
+        raise LookupError("审核条目不存在")
+    return out

@@ -1,12 +1,12 @@
 /**
- * 命令审核接口：条目查询走真实后端（GET /review/items）；
- * 处置/撤销按钮仅展示，功能暂未实现。审核记录抽屉使用演示数据。
+ * 命令审核接口：条目查询/生成候选/处置/审核记录走真实后端。
  */
 
 import { API_BASE, authHeaders, toRequestError } from './client'
 
 export type ReviewSeverity = 'error' | 'warn' | 'info'
-export type ReviewDecisionAction = 'accept' | 'edit' | 'skip'
+/** 审核处置状态：accepted 已采纳、rejected 已拒绝。 */
+export type ReviewDecisionAction = 'accepted' | 'rejected'
 
 export type ReviewItemType = 'unknown_source' | 'missing_target_impl' | 'unverified_impl'
 
@@ -77,28 +77,19 @@ export interface ReviewItemsQuery {
   type?: ReviewItemType
 }
 
-/* ---------------------------- 审核记录（演示数据） ---------------------------- */
+/* ---------------------------- 审核记录 ---------------------------- */
 
-/** 后端持久化的审核处置结果（演示）。 */
-export interface ReviewDecisionDto {
-  item_key: string
-  action: ReviewDecisionAction
-  decided_text: string | null
-  candidate_id: number | null
-}
-
-/** 审核记录条目：一条处置及关联命令的展示信息（演示）。 */
+/** 审核记录条目：一条处置留痕（review_decisions）及关联条目的设备信息。 */
 export interface ReviewHistoryItemDto {
-  item_key: string
+  item_hash: string
   action: ReviewDecisionAction
-  decided_text: string | null
-  request_id: string
+  src_text: string[]
+  dest_text: string[] | null
+  candidate_id: number | null
   source_vendor: string
   source_model: string
   target_vendor: string
   target_model: string
-  source_text: string
-  codes: string[]
   created_at: string
   updated_at: string
 }
@@ -116,23 +107,6 @@ export interface ReviewHistoryQuery {
   action?: ReviewDecisionAction | 'all'
   keyword?: string
 }
-
-const MOCK_HISTORY: ReviewHistoryItemDto[] = [
-  {
-    item_key: 'mock-history-1',
-    action: 'accept',
-    decided_text: null,
-    request_id: 'req-mock-history',
-    source_vendor: '华为',
-    source_model: 'S5735',
-    target_vendor: 'H3C',
-    target_model: 'S6520',
-    source_text: 'lldp enable',
-    codes: ['unknown_command'],
-    created_at: '2026-11-27T09:00:00',
-    updated_at: '2026-11-27T09:40:00',
-  },
-]
 
 /* ---------------------------- 真实接口 ---------------------------- */
 
@@ -153,11 +127,20 @@ export async function listReviewItems(
   return (await response.json()) as ReviewItemsPageDto
 }
 
-/** 为审核条目生成目标厂商候选命令段（两步 LLM，可能较慢），返回回写后的条目。 */
-export async function generateCandidate(itemHash: string): Promise<ReviewItemDto> {
+/** 为审核条目生成目标厂商候选命令段（两步 LLM，可能较慢），返回回写后的条目。
+ * sourceText 为页面最新修改的源命令，后端先落库再生成。 */
+export async function generateCandidate(
+  itemHash: string,
+  sourceText?: string[],
+): Promise<ReviewItemDto> {
+  const hasBody = sourceText !== undefined
   const response = await fetch(
     `${API_BASE}/api/v1/review/items/${encodeURIComponent(itemHash)}/candidate`,
-    { method: 'POST', headers: authHeaders() },
+    {
+      method: 'POST',
+      headers: hasBody ? { ...authHeaders(), 'Content-Type': 'application/json' } : authHeaders(),
+      body: hasBody ? JSON.stringify({ source_text: sourceText }) : undefined,
+    },
   )
   if (!response.ok) throw await toRequestError(response, '生成候选失败')
   return (await response.json()) as ReviewItemDto
@@ -173,28 +156,57 @@ export async function fetchReviewItem(itemHash: string): Promise<ReviewItemDto> 
   return (await response.json()) as ReviewItemDto
 }
 
+/** 处置审核条目（采纳/拒绝），返回处置后的条目与全局统计。
+ * sourceText/targetText 为页面最新编辑，后端先落库再处置。 */
+export async function decideItem(
+  itemHash: string,
+  body: {
+    action: 'accepted' | 'rejected'
+    source_text?: string[]
+    target_text?: string[]
+    candidate_id?: number
+  },
+): Promise<{ item: ReviewItemDto; stats: ReviewStatsDto }> {
+  const response = await fetch(
+    `${API_BASE}/api/v1/review/items/${encodeURIComponent(itemHash)}/decision`,
+    {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+  )
+  if (!response.ok) throw await toRequestError(response, '审核处置失败')
+  return (await response.json()) as { item: ReviewItemDto; stats: ReviewStatsDto }
+}
+
+/** 撤销审核处置：删除处置留痕、条目回到待审列表，并回滚知识库变更。返回回滚后的条目。 */
+export async function revokeDecision(itemHash: string): Promise<ReviewItemDto> {
+  const response = await fetch(
+    `${API_BASE}/api/v1/review/items/${encodeURIComponent(itemHash)}/revoke`,
+    { method: 'POST', headers: authHeaders() },
+  )
+  if (!response.ok) throw await toRequestError(response, '撤销审核失败')
+  return (await response.json()) as ReviewItemDto
+}
+
 /** 检查点快照接口已下线，返回空列表。 */
 export async function listReviewDecisionSnapshots(): Promise<
   { request_id: string; line_index: number; action: ReviewDecisionAction; decided_text: string | null; original_tone: string }[]
 > {
   return []
 }
-
-/** 分页读取审核处置记录（演示数据）。 */
+/** 分页读取审核处置留痕（review_decisions 表），按处置时间倒序。 */
 export async function listReviewHistory(
   query: ReviewHistoryQuery = {},
 ): Promise<ReviewHistoryPageDto> {
-  const page = query.page ?? 1
-  const pageSize = query.pageSize ?? 10
-  const rows = MOCK_HISTORY.filter(
-    (item) =>
-      (query.action === undefined || query.action === 'all' || item.action === query.action) &&
-      (!query.keyword || item.source_text.includes(query.keyword)),
-  )
-  return {
-    items: rows.slice((page - 1) * pageSize, page * pageSize),
-    total: rows.length,
-    page,
-    page_size: pageSize,
-  }
+  const params = new URLSearchParams()
+  params.set('page', String(query.page ?? 1))
+  params.set('page_size', String(query.pageSize ?? 10))
+  if (query.action && query.action !== 'all') params.set('action', query.action)
+  if (query.keyword) params.set('keyword', query.keyword)
+  const response = await fetch(`${API_BASE}/api/v1/review/decisions?${params.toString()}`, {
+    headers: authHeaders(),
+  })
+  if (!response.ok) throw await toRequestError(response, '加载审核记录失败')
+  return (await response.json()) as ReviewHistoryPageDto
 }

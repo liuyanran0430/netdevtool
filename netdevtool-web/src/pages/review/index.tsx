@@ -3,6 +3,7 @@ import { Input, Modal, message } from 'antd'
 import { PageHeader } from '../../components/PageHeader'
 import { saveCheckpoint } from '../translate/storage'
 import {
+  decideItem,
   listReviewDecisionSnapshots,
   listReviewItems,
   type ReviewDecisionAction,
@@ -11,6 +12,7 @@ import {
   type ReviewItemsPageDto,
 } from '../../api/review'
 import { toReviewItems, type ReviewItem } from './deriveItems'
+import { removeCommandDraft } from './storage'
 import { ReviewCard } from './components/ReviewCard'
 import { ReviewBatchBar } from './components/ReviewBatchBar'
 import { ReviewHistoryDrawer } from './components/ReviewHistoryDrawer'
@@ -102,22 +104,53 @@ export function ReviewPage() {
   const disposed = stats.accepted + stats.rejected
   const totalAll = stats.pending + disposed
 
-  // 处置按钮仅展示，功能暂未实现
+  // 处置：双写 review_items.status 与 review_decisions 留痕，成功后原位移除条目
+  // 页面最新编辑（source_text/target_text）先落库再处置
   const submitDecision = async (
-    _item: ReviewItem,
-    _action: ReviewDecisionAction,
-    _extra: { decided_text?: string; candidate_id?: number } = {},
+    item: ReviewItem,
+    action: ReviewDecisionAction,
+    extra: { source_text?: string[]; target_text?: string[]; candidate_id?: number } = {},
   ) => {
-    message.info('审核处置功能暂未实现')
+    try {
+      const result = await decideItem(item.key, {
+        action,
+        source_text: extra.source_text,
+        target_text: extra.target_text,
+        candidate_id: extra.candidate_id,
+      })
+      // 条目已出待审列表，本地草稿一并清理
+      removeCommandDraft(item.key)
+      setSelected((previous) => {
+        const next = new Set(previous)
+        next.delete(item.key)
+        return next
+      })
+      setData((previous) =>
+        previous
+          ? {
+              ...previous,
+              items: previous.items.filter((it) => it.item_hash !== item.key),
+              total: Math.max(0, previous.total - 1),
+              stats: result.stats,
+            }
+          : previous,
+      )
+      // 当前页只剩这一条且不在第一页时回退上一页，避免出现假空页
+      if (data && data.items.length === 1 && currentPage > 1) setPage(currentPage - 1)
+      message.success(action === 'rejected' ? '已拒绝' : '已采纳')
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '审核处置失败')
+    }
   }
 
-  const applyAccept = (item: ReviewItem, candidateId?: number) =>
-    submitDecision(item, 'accept', candidateId == null ? {} : { candidate_id: candidateId })
+  // 采纳：源/目标命令按页面当前内容先落库再处置，成功后原位移除条目
+  const applyAccept = (item: ReviewItem, sourceText: string[], targetText: string[]) =>
+    submitDecision(item, 'accepted', {
+      source_text: sourceText,
+      target_text: targetText,
+    })
 
-  const applyEdit = (item: ReviewItem, text: string) =>
-    submitDecision(item, 'edit', { decided_text: text })
-
-  const applySkip = (item: ReviewItem) => submitDecision(item, 'skip')
+  const applyReject = (item: ReviewItem) => submitDecision(item, 'rejected')
 
   // 生成候选后只更新对应条目，不刷新整页
   const refreshItem = useCallback((dto: ReviewItemDto) => {
@@ -151,16 +184,32 @@ export function ReviewPage() {
     })
   }
 
-  const batchApply = async (_action: 'accept' | 'skip') => {
+  // 批量处置：逐条调用处置接口，结束统一刷新整页（成功条目已离列表）
+  const batchApply = async (action: 'accept' | 'reject') => {
+    const keys = [...selected]
+    if (keys.length === 0) return
+    const backendAction = action === 'reject' ? 'rejected' : 'accepted'
+    const results = await Promise.allSettled(
+      keys.map(async (key) => {
+        await decideItem(key, { action: backendAction })
+        removeCommandDraft(key)
+      }),
+    )
     setSelected(new Set())
-    message.info('审核处置功能暂未实现')
+    const failed = results.filter((result) => result.status === 'rejected').length
+    if (failed === 0) {
+      message.success(`已${action === 'reject' ? '拒绝' : '采纳'} ${keys.length} 条`)
+    } else {
+      message.error(`${keys.length - failed} 条成功，${failed} 条处置失败`)
+    }
+    await fetchPage(true)
   }
 
   const handleBatchAccept = () => {
     if (selectedCount === 0) return
     Modal.confirm({
       title: `确认采纳已选的 ${selectedCount} 条命令？`,
-      content: '采纳结果将写入数据库，相关条目移入审核记录，可在审核记录中撤销。',
+      content: '采纳结果将写入数据库，相关条目移出待审核列表。',
       okText: '确认采纳',
       cancelText: '取消',
       onOk: () => batchApply('accept'),
@@ -186,7 +235,7 @@ export function ReviewPage() {
         const reviews = byRequest[snapshot.request_id] ?? {}
         // 检查点与翻译页共用 reviews 覆盖层，键为结果行下标（0 开始），后端 lineIndex 从 1 开始
         reviews[snapshot.line_index - 1] = {
-          tone: snapshot.action === 'skip' ? snapshot.original_tone : 'success',
+          tone: snapshot.action === 'rejected' ? snapshot.original_tone : 'success',
           text: snapshot.decided_text ?? undefined,
         }
         byRequest[snapshot.request_id] = reviews
@@ -322,9 +371,8 @@ export function ReviewPage() {
                   item={item}
                   checked={selected.has(item.key)}
                   onCheck={(checked) => toggleSelect(item.key, checked)}
-                  onAccept={() => applyAccept(item)}
-                  onEditAccept={(text) => applyEdit(item, text)}
-                  onSkip={() => applySkip(item)}
+                  onAccept={(sourceText, targetText) => applyAccept(item, sourceText, targetText)}
+                  onReject={() => applyReject(item)}
                   onItemUpdated={refreshItem}
                 />
               ))}
@@ -342,11 +390,11 @@ export function ReviewPage() {
           onToggleAll={toggleSelectAll}
           onClear={() => setSelected(new Set())}
           onBatchAccept={handleBatchAccept}
-          onBatchSkip={() => batchApply('skip')}
+          onBatchReject={() => batchApply('reject')}
         />
 
         <footer className="flex flex-col gap-1 text-[10px] text-ink-400 sm:flex-row sm:items-center sm:justify-between">
-          <span>处置按钮仅展示，功能暂未实现</span>
+          <span>审核记录抽屉暂为演示数据，撤销功能未实现</span>
           <span>网络设备知识助手 · 命令审核</span>
         </footer>
       </div>

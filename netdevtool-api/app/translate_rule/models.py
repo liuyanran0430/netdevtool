@@ -17,6 +17,18 @@ def extract_placeholders(template: str) -> set[str]:
     return set(PLACEHOLDER_RE.findall(template))
 
 
+def _as_command_lines(value: object) -> list[str]:
+    """补充条目命令的归一化：字符串按行拆分，列表逐行去空白，空命令报错。"""
+    if isinstance(value, str):
+        value = value.splitlines()
+    if not isinstance(value, list):
+        raise ValueError("command 必须是字符串或字符串列表")
+    lines = [str(line).strip() for line in value if str(line).strip()]
+    if not lines:
+        raise ValueError("command 不能为空")
+    return lines
+
+
 def split_optional_chunks(template: str) -> list[tuple[str, bool]]:
     """按 `[ ... ]` 把模板拆成必选/可选片段，返回 `(片段, 是否可选)`。
 
@@ -200,6 +212,8 @@ class Implementation(BaseModel):
     unsupported_reason: str | None = None
     warnings: list[str] = Field(default_factory=list)
     sources: list[str] = Field(default_factory=list)
+    # 功能说明（补充层采纳时从审核条目 messages 留痕）
+    description: str | None = None
     # 来源层：core=人工维护的核心层，supplement=AI 兜底沉淀的补充层
     origin: str = "core"
 
@@ -310,7 +324,11 @@ class InterfaceNaming(BaseModel):
 
 
 class SupplementSource(BaseModel):
-    """补充条目：源侧命令定义。"""
+    """补充条目：源侧命令定义。
+
+    command 支持多行命令段：字符串按行拆分，或直接给字符串列表，
+    加载时合成一个 segment 内的多条 LineSpec。
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -319,7 +337,7 @@ class SupplementSource(BaseModel):
     product: str | None = None
     os: str | None = None
     view_path: list[str] = Field(default_factory=list)
-    command: str = Field(min_length=1)
+    command: list[str] = Field(min_length=1)
     parameters: dict[str, ParameterSpec] = Field(default_factory=dict)
 
     @field_validator("vendor", "device_type")
@@ -327,9 +345,18 @@ class SupplementSource(BaseModel):
     def _normalize_lower(cls, value: str) -> str:
         return value.strip().lower()
 
+    @field_validator("command", mode="before")
+    @classmethod
+    def _split_command(cls, value: object) -> list[str]:
+        return _as_command_lines(value)
+
 
 class SupplementTarget(BaseModel):
-    """补充条目：目标侧命令定义。"""
+    """补充条目：目标侧命令定义。
+
+    command 支持多行命令段（同 SupplementSource）；negative_command 仅
+    作用于首行。
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -338,7 +365,7 @@ class SupplementTarget(BaseModel):
     product: str | None = None
     os: str | None = None
     view_path: list[str] = Field(default_factory=list)
-    command: str = Field(min_length=1)
+    command: list[str] = Field(min_length=1)
     pre_commands: list[str] = Field(default_factory=list)
     negative_command: str | None = None
 
@@ -346,6 +373,11 @@ class SupplementTarget(BaseModel):
     @classmethod
     def _normalize_lower(cls, value: str) -> str:
         return value.strip().lower()
+
+    @field_validator("command", mode="before")
+    @classmethod
+    def _split_command(cls, value: object) -> list[str]:
+        return _as_command_lines(value)
 
 
 class SupplementCase(BaseModel):
@@ -363,6 +395,8 @@ class SupplementEntry(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(min_length=1)
+    # 功能说明（采纳时从审核条目 messages 留痕）
+    description: str | None = None
     source: SupplementSource
     target: SupplementTarget
     origin: str = "llm"

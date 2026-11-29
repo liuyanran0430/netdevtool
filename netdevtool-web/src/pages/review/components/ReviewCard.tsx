@@ -76,11 +76,16 @@ interface ReviewCardProps {
   item: ReviewItem
   checked: boolean
   onCheck: (checked: boolean) => void
-  onAccept: () => Promise<void>
-  onEditAccept: (text: string) => Promise<void>
-  onSkip: () => Promise<void>
+  /** 采纳：源/目标命令按命令框当前内容先落库再处置 */
+  onAccept: (sourceText: string[], targetText: string[]) => Promise<void>
+  onReject: () => Promise<void>
   /** 生成候选成功后单条更新列表（结果由后端写回 review_items，按 item_hash 读取） */
   onItemUpdated: (item: ReviewItemDto) => void
+}
+
+/** textarea 文本转逐行（保留缩进，过滤空行） */
+function toLines(value: string): string[] {
+  return value.split('\n').filter((line) => line.trim() !== '')
 }
 
 export function ReviewCard({
@@ -88,12 +93,9 @@ export function ReviewCard({
   checked,
   onCheck,
   onAccept,
-  onEditAccept,
-  onSkip,
+  onReject,
   onItemUpdated,
 }: ReviewCardProps) {
-  const [editing, setEditing] = useState(false)
-  const [draft, setDraft] = useState('')
   const [manualLoading, setManualLoading] = useState(false)
   // 命令区允许就地编辑；优先恢复本地草稿，其次条目内容
   const savedDraft = readCommandDraft(item.key)
@@ -130,8 +132,8 @@ export function ReviewCard({
   const handleGenerate = async () => {
     setGenerating(true)
     try {
-      // 后端生成并回写后直接返回条目最新数据（与列表/单条查询同一来源）
-      const updated = await generateCandidate(item.key)
+      // 页面最新源命令先落库再生成（后端用更新后的文本解析）
+      const updated = await generateCandidate(item.key, toLines(sourceDraft))
       onItemUpdated(updated)
       message.success('候选已生成，请核对目标命令')
     } catch (error) {
@@ -150,39 +152,18 @@ export function ReviewCard({
 
   const borderClass = checked ? 'border-brand-line' : 'border-line'
 
-  const startEdit = () => {
-    setDraft(item.sourceText)
-    setEditing(true)
-  }
-
-  const confirmEdit = () => {
-    const text = draft.trim()
-    if (!text) return
-    Modal.confirm({
-      title: '确认修改后采纳？',
-      content: (
-        <div className="flex flex-col gap-2 pt-1 text-xs text-ink-700">
-          <span className="break-all rounded bg-soft px-2 py-1.5 font-mono text-[13px] text-ink-900">
-            {text}
-          </span>
-        </div>
-      ),
-      okText: '确认采纳',
-      cancelText: '取消',
-      onOk: () => {
-        setEditing(false)
-        return onEditAccept(text)
-      },
-    })
-  }
-
   const handleAccept = () => {
+    // 命令框当前内容即为采纳内容：源/目标命令先落库再处置
+    if (!toLines(sourceDraft).length || !toLines(targetDraft).length) {
+      message.warning('源命令和目标命令不能为空')
+      return
+    }
     Modal.confirm({
-      title: '确认采纳该命令？',
-      content: '采纳结果将写入数据库，该条目移入审核记录。',
+      title: '确认采纳该条目？',
+      content: '源/目标命令将按当前内容写入数据库，该条目移入审核记录。',
       okText: '确认采纳',
       cancelText: '取消',
-      onOk: () => onAccept(),
+      onOk: () => onAccept(toLines(sourceDraft), toLines(targetDraft)),
     })
   }
 
@@ -268,84 +249,48 @@ export function ReviewCard({
 
       <p className="mt-2.5 text-xs text-ink-500">说明：{item.message}</p>
 
-      {editing ? (
-        <div className="mt-3 flex flex-col gap-2">
-          <textarea
-            className="w-full rounded-md border border-line px-3 py-2 font-mono text-[13px] leading-[22px] text-ink-900 outline-none focus:border-brand-line"
-            rows={2}
-            autoFocus
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-          />
-          <div className="flex items-center gap-2.5">
-            <button
-              type="button"
-              disabled={!draft.trim()}
-              onClick={confirmEdit}
-              className="flex h-[30px] items-center rounded-md bg-brand px-4 text-xs font-medium text-white disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              确认采纳
-            </button>
-            <button
-              type="button"
-              onClick={() => setEditing(false)}
-              className="flex h-[30px] items-center rounded-md border border-line bg-white px-4 text-xs text-ink-700"
-            >
-              取消
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div className="mt-3 flex flex-wrap items-center gap-2.5">
+      <div className="mt-3 flex flex-wrap items-center gap-2.5">
+        <button
+          type="button"
+          onClick={handleAccept}
+          className="flex h-[30px] items-center gap-1.5 rounded-md bg-brand px-4 text-xs font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <EditOutlined className="text-[13px]" />
+          采纳
+        </button>
+        <button
+          type="button"
+          onClick={onReject}
+          className="flex h-[30px] items-center gap-1.5 rounded-md border border-danger-line bg-white px-4 text-xs text-danger"
+        >
+          <CloseOutlined className="text-[12px]" />
+          拒绝
+        </button>
+        {item.codes.includes('unknown_source') || item.codes.includes('missing_target_impl') ? (
           <button
             type="button"
-            onClick={handleAccept}
-            className="flex h-[30px] items-center rounded-md bg-brand px-4 text-xs font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
+            disabled={generating}
+            onClick={() => void handleGenerate()}
+            className="flex h-[30px] items-center gap-1.5 rounded-md border border-brand-line bg-white px-4 text-xs text-brand disabled:cursor-not-allowed disabled:opacity-50"
           >
-            采纳
+            <ThunderboltOutlined className="text-[13px]" />
+            {generating
+              ? '生成中…'
+              : item.candidateStatus
+                ? '重新候选'
+                : '生成候选'}
           </button>
-          <button
-            type="button"
-            onClick={startEdit}
-            className="flex h-[30px] items-center gap-1.5 rounded-md border border-line bg-white px-4 text-xs text-ink-700"
-          >
-            <EditOutlined className="text-[13px]" />
-            修改后采纳
-          </button>
-          <button
-            type="button"
-            onClick={onSkip}
-            className="flex h-[30px] items-center gap-1.5 rounded-md border border-danger-line bg-white px-4 text-xs text-danger"
-          >
-            <CloseOutlined className="text-[12px]" />
-            拒绝
-          </button>
-          {item.codes.includes('unknown_source') || item.codes.includes('missing_target_impl') ? (
-            <button
-              type="button"
-              disabled={generating}
-              onClick={() => void handleGenerate()}
-              className="flex h-[30px] items-center gap-1.5 rounded-md border border-brand-line bg-white px-4 text-xs text-brand disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <ThunderboltOutlined className="text-[13px]" />
-              {generating
-                ? '生成中…'
-                : item.candidateStatus
-                  ? '重新候选'
-                  : '生成候选'}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            disabled={manualLoading}
-            onClick={() => void handleOpenManual()}
-            className="ml-auto flex items-center gap-1 text-[11px] text-brand-strong disabled:cursor-not-allowed disabled:text-ink-300"
-          >
-            {manualLoading ? '打开中…' : '查看设备手册'}
-            <span className="text-[10px]">↗</span>
-          </button>
-        </div>
-      )}
+        ) : null}
+        <button
+          type="button"
+          disabled={manualLoading}
+          onClick={() => void handleOpenManual()}
+          className="ml-auto flex items-center gap-1 text-[11px] text-brand-strong disabled:cursor-not-allowed disabled:text-ink-300"
+        >
+          {manualLoading ? '打开中…' : '查看设备手册'}
+          <span className="text-[10px]">↗</span>
+        </button>
+      </div>
     </article>
   )
 }

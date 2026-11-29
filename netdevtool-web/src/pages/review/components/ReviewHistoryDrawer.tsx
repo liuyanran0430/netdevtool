@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Drawer, Input, message } from 'antd'
+import { Drawer, Input, Modal, message } from 'antd'
 import {
   ArrowLeftOutlined,
   ArrowRightOutlined,
@@ -10,6 +10,7 @@ import {
 } from '@ant-design/icons'
 import {
   listReviewHistory,
+  revokeDecision,
   type ReviewDecisionAction,
   type ReviewHistoryPageDto,
 } from '../../../api/review'
@@ -18,21 +19,18 @@ const PAGE_SIZE = 10
 
 const ACTION_OPTIONS: { value: 'all' | ReviewDecisionAction; label: string }[] = [
   { value: 'all', label: '全部' },
-  { value: 'accept', label: '已采纳' },
-  { value: 'edit', label: '修改后采纳' },
-  { value: 'skip', label: '已拒绝' },
+  { value: 'accepted', label: '已采纳' },
+  { value: 'rejected', label: '已拒绝' },
 ]
 
 const ACTION_LABELS: Record<ReviewDecisionAction, string> = {
-  accept: '已采纳',
-  edit: '修改后采纳',
-  skip: '已拒绝',
+  accepted: '已采纳',
+  rejected: '已拒绝',
 }
 
 const ACTION_CLASSES: Record<ReviewDecisionAction, string> = {
-  accept: 'bg-success-soft text-success',
-  edit: 'bg-brand-soft text-brand',
-  skip: 'bg-danger-soft text-danger',
+  accepted: 'bg-success-soft text-success',
+  rejected: 'bg-danger-soft text-danger',
 }
 
 interface ReviewHistoryDrawerProps {
@@ -50,7 +48,7 @@ function formatTime(value: string): string {
   })
 }
 
-export function ReviewHistoryDrawer({ open, onClose }: ReviewHistoryDrawerProps) {
+export function ReviewHistoryDrawer({ open, onClose, onChanged }: ReviewHistoryDrawerProps) {
   const [data, setData] = useState<ReviewHistoryPageDto | null>(null)
   const [loading, setLoading] = useState(false)
   const [failed, setFailed] = useState(false)
@@ -90,8 +88,24 @@ export function ReviewHistoryDrawer({ open, onClose }: ReviewHistoryDrawerProps)
   const items = data?.items ?? []
   const total = data?.total ?? 0
 
-  const handleRevoke = async (_itemKey: string) => {
-    message.info('审核处置功能暂未实现')
+  const handleRevoke = (itemKey: string) => {
+    Modal.confirm({
+      title: '确认撤销此审核？',
+      content: '该条目将回到待审核列表，采纳时产生的知识库变更会被回滚。',
+      okText: '确认撤销',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await revokeDecision(itemKey)
+          message.success('已撤销，条目回到待审核列表')
+          // 主列表刷新出回到待审的条目，审核记录同步移除该条
+          onChanged?.()
+          await load()
+        } catch (error) {
+          message.error(error instanceof Error ? error.message : '撤销审核失败')
+        }
+      },
+    })
   }
 
   const renderBody = () => {
@@ -131,15 +145,19 @@ export function ReviewHistoryDrawer({ open, onClose }: ReviewHistoryDrawerProps)
     return (
       <div className="space-y-2.5">
         {items.map((item) => {
+          const sourceText = item.src_text.join('\n')
           const targetLine =
-            item.action === 'skip' ? null : item.decided_text || item.source_text
+            item.action === 'rejected' ? null : item.dest_text?.join('\n') || sourceText
           return (
             <div
-              key={item.item_key}
+              key={item.item_hash}
               className="group rounded-xl border border-line bg-white p-3 transition-colors hover:border-brand-line"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="shrink-0 truncate text-[11px] text-ink-500">
+                    {item.source_vendor} → {item.target_vendor}
+                  </span>
                   <span
                     className={`shrink-0 rounded-full px-2 py-[1px] text-[10px] ${ACTION_CLASSES[item.action]}`}
                   >
@@ -152,15 +170,15 @@ export function ReviewHistoryDrawer({ open, onClose }: ReviewHistoryDrawerProps)
               </div>
 
               <div className="mt-2 space-y-1">
-                <div className="break-all rounded-md bg-soft px-2 py-1 font-mono text-[11px] text-ink-900">
-                  {item.source_text || '（空行）'}
+                <div className="break-all whitespace-pre-wrap rounded-md bg-soft px-2 py-1 font-mono text-[11px] text-ink-900">
+                  {sourceText || '（空行）'}
                 </div>
                 {targetLine ? (
                   <>
                     <div className="pl-2 text-[10px] text-ink-300">
                       <ArrowRightOutlined className="rotate-90" />
                     </div>
-                    <div className="break-all rounded-md border border-line-soft px-2 py-1 font-mono text-[11px] text-ink-900">
+                    <div className="break-all whitespace-pre-wrap rounded-md border border-line-soft px-2 py-1 font-mono text-[11px] text-ink-900">
                       {targetLine}
                     </div>
                   </>
@@ -171,12 +189,11 @@ export function ReviewHistoryDrawer({ open, onClose }: ReviewHistoryDrawerProps)
 
               <div className="mt-2 flex items-center justify-between gap-2 border-t border-line-soft pt-2 text-[10px] text-ink-400">
                 <span className="truncate">
-                  {item.source_vendor} {item.source_model} → {item.target_vendor}{' '}
-                  {item.target_model}
+                  {item.source_model} → {item.target_model}
                 </span>
                 <button
                   type="button"
-                  onClick={() => void handleRevoke(item.item_key)}
+                  onClick={() => handleRevoke(item.item_hash)}
                   className="flex shrink-0 items-center gap-1 text-[11px] text-brand opacity-0 transition-opacity group-hover:opacity-100"
                 >
                   撤销此审核
@@ -257,6 +274,7 @@ export function ReviewHistoryDrawer({ open, onClose }: ReviewHistoryDrawerProps)
       destroyOnClose
     >
       <div className="mb-3 flex items-center gap-2">
+        <span className="shrink-0 text-[12px] text-ink-500">动作：</span>
         <select
           className="h-[30px] rounded-md border border-line bg-white px-2 text-[12px] text-ink-500 outline-none focus:border-brand-line"
           value={action}
@@ -266,7 +284,7 @@ export function ReviewHistoryDrawer({ open, onClose }: ReviewHistoryDrawerProps)
         >
           {ACTION_OPTIONS.map((option) => (
             <option key={option.value} value={option.value}>
-              动作：{option.label}
+              {option.label}
             </option>
           ))}
         </select>

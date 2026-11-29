@@ -58,6 +58,9 @@ class ParsedEntity:
     command_nos: list[int] = field(default_factory=list)
     negative_each: str | None = None
     invalid: bool = False
+    # 命中的 segment 在实现内的下标（补充知识库一行一段时定位渲染目标）；
+    # 核心层实例未记录时为 None，渲染保持原有全段展开行为
+    segment_index: int | None = None
 
     @property
     def source_no(self) -> int:
@@ -795,6 +798,7 @@ class SourceParser:
                 negative_each=negative_each,
                 source_nos=[no],
                 command_nos=[no],
+                segment_index=rule.index,
             )
             document.entities.append(entity)
             return entity
@@ -815,6 +819,7 @@ class SourceParser:
                 view,
                 source_nos=[no],
                 command_nos=[no],
+                segment_index=rule.index,
             )
             groups[group_key] = entity
             document.entities.append(entity)

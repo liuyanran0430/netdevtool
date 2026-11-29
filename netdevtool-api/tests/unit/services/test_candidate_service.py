@@ -122,7 +122,8 @@ def test_generate_unknown_source_two_steps(
         if schema is candidate_service.SourceAnalysis:
             payload = candidate_service.SourceAnalysis(
                 description="配置 OSPF 进程与路由器 ID",
-                command_lines=["ospf {process_id}", "  router-id {router_id}"],
+                view_path=["ospf {process_id}"],
+                command_lines=["router-id {router_id}"],
                 notes="在系统视图下执行",
             )
         else:
@@ -164,8 +165,8 @@ def test_generate_unknown_source_two_steps(
     assert "ospf {process_id}" in calls[1][1]["command"]
     assert out.target_lines == ["ospf {process_id}", "  router-id {router_id}"]
     assert out.status == "successed"
-    # 生成成功后回写审核条目：source_text 用第一步 command_lines，
-    # target_text 用 view_path + 按视图深度缩进的命令行
+    # 生成成功后回写审核条目：source_text 用 view_path + 按视图深度缩进的命令行，
+    # target_text 同约定
     written = item_repo.get_by_hash.return_value
     assert written.source_text == ["ospf {process_id}", "  router-id {router_id}"]
     assert written.target_text == [

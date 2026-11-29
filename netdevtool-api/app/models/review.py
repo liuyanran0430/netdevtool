@@ -7,10 +7,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
-    Integer,
-    SmallInteger,
     String,
-    Text,
     UniqueConstraint,
     func,
 )
@@ -63,6 +60,18 @@ class ReviewDecision(Base):
     item_hash: Mapped[str] = mapped_column(
         String(40), nullable=False, comment="稳定段标识（src_dev_id+dest_dev_id+source_text 哈希）"
     )
+    src_dev_id: Mapped[int | None] = mapped_column(
+        BIGINT(unsigned=True),
+        ForeignKey("devices.id"),
+        nullable=True,
+        comment="处置时的源设备档案 devices.id 快照",
+    )
+    dest_dev_id: Mapped[int | None] = mapped_column(
+        BIGINT(unsigned=True),
+        ForeignKey("devices.id"),
+        nullable=True,
+        comment="处置时的目标设备档案 devices.id 快照",
+    )
     action: Mapped[ReviewStatus] = mapped_column(
         SAEnum(
             ReviewStatus,
@@ -72,8 +81,15 @@ class ReviewDecision(Base):
         nullable=False,
         comment="处置状态：pending=未处理, accepted=已接受, rejected=已拒绝",
     )
-    decided_text: Mapped[str | None] = mapped_column(
-        Text, nullable=True, comment="修改后采纳的命令文本"
+    src_text: Mapped[list | None] = mapped_column(
+        JSON,
+        nullable=True,
+        comment="处置时的源命令文本快照（逐行）",
+    )
+    dest_text: Mapped[list | None] = mapped_column(
+        JSON,
+        nullable=True,
+        comment="采纳的目标命令文本（逐行）；拒绝时为空",
     )
     candidate_id: Mapped[int | None] = mapped_column(
         BigInteger, nullable=True, comment="采纳时沉淀的 AI 候选 id"

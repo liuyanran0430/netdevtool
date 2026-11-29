@@ -54,8 +54,12 @@ class SourceAnalysis(BaseModel):
     """第一步输出：源命令段解析。"""
 
     description: str = Field(..., description="一行功能说明")
+    view_path: list[str] = Field(
+        default_factory=list,
+        description="源命令段的视图命令（创建/进入配置对象），可多级，无视图时为空",
+    )
     command_lines: list[str] = Field(
-        ..., min_length=1, description="抽取参数后的命令行，{参数名} 格式"
+        ..., min_length=1, description="视图内命令行（不含视图命令），{参数名} 格式"
     )
     notes: str | None = Field(default=None, description="视图路径/前置命令等补充说明")
 
@@ -122,11 +126,26 @@ def _join_target_lines(view_path: list[str], target_lines: list[str]) -> list[st
     return [*view_path, *(indent + line for line in target_lines)]
 
 
-def generate_candidate(db: Session, *, user_id: int, item_hash: str) -> ReviewCandidateOut:
-    """为审核条目生成目标厂商候选命令段，全程留痕 supplement_candidates。"""
+def generate_candidate(
+    db: Session,
+    *,
+    user_id: int,
+    item_hash: str,
+    source_text: list[str] | None = None,
+) -> ReviewCandidateOut:
+    """为审核条目生成目标厂商候选命令段，全程留痕 supplement_candidates。
+
+    source_text 为页面最新修改的源命令：先落库再生成，保证第一步解析
+    使用的是用户看到的文本。item_hash 为静态标识，不随文本修改重算。
+    """
     item = ReviewItemRepository(db).get_by_hash(user_id=user_id, item_hash=item_hash)
     if item is None:
         raise CandidateGenerationError("审核条目不存在")
+    if source_text is not None:
+        cleaned = [line for line in source_text if line.strip()]
+        if cleaned:
+            item.source_text = cleaned
+            db.commit()
     if item.type not in {
         ReviewItemType.unknown_source,
         ReviewItemType.missing_target_impl,
@@ -189,7 +208,10 @@ def generate_candidate(db: Session, *, user_id: int, item_hash: str) -> ReviewCa
             # 第二步：生成目标厂商命令段（两种类型复用）
             if item.type == ReviewItemType.unknown_source and source_analysis:
                 description = source_analysis.description
-                command = "\n".join(source_analysis.command_lines)
+                # 命令段含视图结构（视图命令在前、命令行缩进），便于第二步对齐
+                command = "\n".join(
+                    _join_target_lines(source_analysis.view_path, source_analysis.command_lines)
+                )
                 if source_analysis.notes:
                     command += f"\n（补充：{source_analysis.notes}）"
             else:
@@ -279,7 +301,11 @@ def generate_candidate(db: Session, *, user_id: int, item_hash: str) -> ReviewCa
             # 功能说明重写 messages（unknown_source=第一步输出，
             # missing_target_impl=实体 description），不保留类型默认文案
             if item.type == ReviewItemType.unknown_source and source_analysis:
-                item.source_text = list(source_analysis.command_lines)
+                # 视图命令在前、命令行按视图深度缩进（每层 2 空格），与
+                # target_text 同约定，采纳回写 yaml 时按缩进反解 view_path/command
+                item.source_text = _join_target_lines(
+                    source_analysis.view_path, source_analysis.command_lines
+                )
             if description:
                 item.messages = [description]
             item.target_text = _join_target_lines(

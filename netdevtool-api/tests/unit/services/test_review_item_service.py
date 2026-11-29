@@ -1,5 +1,6 @@
 """审核条目物化：未识别段聚合与目标侧实体段写入。"""
 
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -22,6 +23,24 @@ def repository(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     repo = MagicMock(spec=ReviewItemRepository)
     monkeypatch.setattr(review_item_service, "ReviewItemRepository", lambda db: repo)
     return repo
+
+
+def make_item(item_hash: str = "hash-1") -> MagicMock:
+    item = MagicMock()
+    item.id = 1
+    item.item_hash = item_hash
+    item.request_id = "req-1"
+    item.type = ReviewItemType.unknown_source
+    item.status = ReviewStatus.pending
+    item.source_text = ["ospf 100"]
+    item.target_text = ["ospf 100"]
+    item.original_tone = "warn"
+    item.messages = ["说明"]
+    item.entities_id = None
+    item.src_dev_id = None
+    item.dest_dev_id = None
+    item.created_at = datetime.now()
+    return item
 
 
 def make_task(user_id: int | None = 1) -> MagicMock:
@@ -167,6 +186,7 @@ def test_materialize_entity_segment_target_text_from_yaml(
     line = MagicMock()
     line.text = "ospf {process_id} [router-id {router_id}]"
     segment = MagicMock()
+    segment.path = ["router bgp {local_as}"]
     segment.lines = [line]
     impl = MagicMock()
     impl.supported = True
@@ -189,11 +209,15 @@ def test_materialize_entity_segment_target_text_from_yaml(
         db, make_task(), result, parsed, target_device=target_device
     )
 
-    # target_text 来自目标厂商 yaml 模板，去掉可选片段方括号
+    # target_text 来自目标厂商 yaml 模板：视图命令在前，命令行按视图深度缩进，
+    # 去掉可选片段方括号
     rows = repo.upsert_many.call_args.args[0]
     entity_rows = [row for row in rows if row["entities_id"] == ["ospf"]]
     assert entity_rows[0]["source_text"] == ["ospf {process_id}"]
-    assert entity_rows[0]["target_text"] == ["ospf {process_id} router-id {router_id}"]
+    assert entity_rows[0]["target_text"] == [
+        "router bgp {local_as}",
+        "  ospf {process_id} router-id {router_id}",
+    ]
 
 
 def test_materialize_dedupes_by_item_hash_within_task(
@@ -226,3 +250,93 @@ def test_materialize_skips_task_without_user(
 
     assert count == 0
     repo.upsert_many.assert_not_called()
+
+
+# ---------------------------- 审核处置 decide_item ----------------------------
+
+
+def test_decide_item_accept_updates_text_and_writes_decision(
+    db: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = repository(monkeypatch)
+    item = make_item()
+    repo.get_by_hash.return_value = item
+    repo.latest_candidates.return_value = {1: None}
+    repo.stats.return_value = {ReviewStatus.accepted: 1, ReviewStatus.pending: 2}
+
+    result = review_item_service.decide_item(
+        db,
+        user_id=1,
+        item_hash="hash-1",
+        action="accepted",
+        source_text=["ospf {process_id}", ""],
+        target_text=["ospf 200", "ospf 300"],
+        candidate_id=9,
+    )
+
+    # 页面最新编辑先落库：空行被过滤，target_text 逐行作为 dest_text 留痕
+    assert item.source_text == ["ospf {process_id}"]
+    assert item.target_text == ["ospf 200", "ospf 300"]
+    repo.upsert_decision.assert_called_once_with(
+        user_id=1,
+        item_hash="hash-1",
+        action=ReviewStatus.accepted,
+        src_dev_id=None,
+        dest_dev_id=None,
+        src_text=["ospf {process_id}"],
+        dest_text=["ospf 200", "ospf 300"],
+        candidate_id=9,
+    )
+    assert result.item.status == "accepted"
+    assert result.stats.accepted == 1
+    assert result.stats.pending == 2
+
+
+def test_decide_item_reject_drops_dest_text(
+    db: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = repository(monkeypatch)
+    item = make_item()
+    repo.get_by_hash.return_value = item
+    repo.latest_candidates.return_value = {1: None}
+    repo.stats.return_value = {ReviewStatus.rejected: 1}
+
+    result = review_item_service.decide_item(
+        db,
+        user_id=1,
+        item_hash="hash-1",
+        action="rejected",
+        source_text=["不应保存"],
+        target_text=["不应保存"],
+        candidate_id=9,
+    )
+
+    # 拒绝时不落库页面编辑，dest_text/candidate_id 均为空
+    assert item.source_text == ["ospf 100"]
+    assert item.target_text == ["ospf 100"]
+    repo.upsert_decision.assert_called_once_with(
+        user_id=1,
+        item_hash="hash-1",
+        action=ReviewStatus.rejected,
+        src_dev_id=None,
+        dest_dev_id=None,
+        src_text=["ospf 100"],
+        dest_text=None,
+        candidate_id=None,
+    )
+    assert result.item.status == "rejected"
+    assert result.stats.rejected == 1
+
+
+def test_decide_item_unknown_hash_raises(
+    db: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = repository(monkeypatch)
+    repo.get_by_hash.return_value = None
+
+    with pytest.raises(LookupError):
+        review_item_service.decide_item(
+            db, user_id=1, item_hash="missing", action="accepted"
+        )
+
+    repo.upsert_decision.assert_not_called()

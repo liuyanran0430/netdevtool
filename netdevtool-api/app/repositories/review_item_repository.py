@@ -4,12 +4,13 @@
 已处置条目的状态以 review_decisions 为唯一事实来源。
 """
 
-from sqlalchemy import case, func, select
+from sqlalchemy import String, case, delete, func, select
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.orm import Session, aliased
 
 from app.models import (
     Device,
+    ReviewDecision,
     ReviewItem,
     ReviewItemType,
     ReviewStatus,
@@ -60,6 +61,60 @@ class ReviewItemRepository:
         )
         self.db.execute(stmt)
         self.db.commit()
+
+    def upsert_decision(
+        self,
+        *,
+        user_id: int,
+        item_hash: str,
+        action: ReviewStatus,
+        src_dev_id: int | None,
+        dest_dev_id: int | None,
+        src_text: list[str] | None,
+        dest_text: list[str] | None,
+        candidate_id: int | None,
+    ) -> None:
+        """按 (user_id, item_hash) 覆盖写入处置留痕；撤销即回写 pending。"""
+        stmt = insert(ReviewDecision).values(
+            user_id=user_id,
+            item_hash=item_hash,
+            src_dev_id=src_dev_id,
+            dest_dev_id=dest_dev_id,
+            action=action,
+            src_text=src_text,
+            dest_text=dest_text,
+            candidate_id=candidate_id,
+        )
+        stmt = stmt.on_duplicate_key_update(
+            src_dev_id=stmt.inserted.src_dev_id,
+            dest_dev_id=stmt.inserted.dest_dev_id,
+            action=stmt.inserted.action,
+            src_text=stmt.inserted.src_text,
+            dest_text=stmt.inserted.dest_text,
+            candidate_id=stmt.inserted.candidate_id,
+            updated_at=func.now(),
+        )
+        self.db.execute(stmt)
+        self.db.commit()
+
+    def delete_decision(self, *, user_id: int, item_hash: str) -> None:
+        """撤销处置：删除该条目的处置留痕记录。"""
+        self.db.execute(
+            delete(ReviewDecision).where(
+                ReviewDecision.user_id == user_id,
+                ReviewDecision.item_hash == item_hash,
+            )
+        )
+        self.db.commit()
+
+    def reset_item_pending(self, *, user_id: int, item_hash: str) -> bool:
+        """撤销处置：条目状态改回 pending（updated_at 由 onupdate 刷新）。"""
+        item = self.get_by_hash(user_id=user_id, item_hash=item_hash)
+        if item is None:
+            return False
+        item.status = ReviewStatus.pending
+        self.db.commit()
+        return True
 
     # ---------------------------- 审核页查询 ----------------------------
 
@@ -143,6 +198,56 @@ class ReviewItemRepository:
             .limit(limit)
         )
         return list(self.db.execute(stmt).all())
+
+    def list_decisions(
+        self,
+        *,
+        user_id: int,
+        action: ReviewStatus | None = None,
+        keyword: str | None = None,
+        offset: int,
+        limit: int,
+    ) -> tuple[list[tuple[ReviewDecision, str, str, str, str]], int]:
+        """分页读取处置留痕，关联条目取源/目标设备厂商与型号；按处置时间倒序。
+
+        keyword 匹配条目源命令文本（JSON 列转字符串模糊匹配）。
+        设备厂商/型号取处置留痕快照的 src_dev_id/dest_dev_id。
+        """
+        source_device = aliased(Device)
+        target_device = aliased(Device)
+        conditions = [ReviewDecision.user_id == user_id]
+        if action is not None:
+            conditions.append(ReviewDecision.action == action)
+        if keyword:
+            conditions.append(ReviewItem.source_text.cast(String).like(f"%{keyword}%"))
+        stmt = (
+            select(
+                ReviewDecision,
+                func.coalesce(source_device.vendor, ""),
+                func.coalesce(source_device.model, ""),
+                func.coalesce(target_device.vendor, ""),
+                func.coalesce(target_device.model, ""),
+            )
+            .join(
+                ReviewItem,
+                (ReviewItem.user_id == ReviewDecision.user_id)
+                & (ReviewItem.item_hash == ReviewDecision.item_hash),
+            )
+            .outerjoin(source_device, ReviewDecision.src_dev_id == source_device.id)
+            .outerjoin(target_device, ReviewDecision.dest_dev_id == target_device.id)
+            .where(*conditions)
+        )
+        total = int(
+            self.db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+        )
+        rows = list(
+            self.db.execute(
+                stmt.order_by(
+                    ReviewDecision.updated_at.desc(), ReviewDecision.id.desc()
+                ).offset(offset).limit(limit)
+            ).all()
+        )
+        return rows, total
 
     def latest_candidates(self, item_ids: list[int]) -> dict[int, SupplementCandidate]:
         """按条目取最近一次生成候选的记录（无记录的条目不在返回中）。"""

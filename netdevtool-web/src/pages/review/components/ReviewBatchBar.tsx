@@ -13,7 +13,7 @@ interface ReviewBatchBarProps {
   onToggleAll: () => void
   onClear: () => void
   onBatchAccept: () => void
-  onBatchSkip: () => void
+  onBatchReject: () => void
 }
 
 function Pagination({
@@ -71,7 +71,7 @@ export function ReviewBatchBar({
   onToggleAll,
   onClear,
   onBatchAccept,
-  onBatchSkip,
+  onBatchReject,
 }: ReviewBatchBarProps) {
   const canBatch = selectedCount > 0
   return (
@@ -104,7 +104,7 @@ export function ReviewBatchBar({
         </button>
         <button
           type="button"
-          onClick={onBatchSkip}
+          onClick={onBatchReject}
           disabled={!canBatch}
           className="flex h-8 items-center gap-1.5 rounded-md border border-danger-line bg-white px-4 text-[13px] text-danger disabled:opacity-40"
         >

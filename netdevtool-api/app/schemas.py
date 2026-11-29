@@ -474,6 +474,53 @@ class ReviewStatsOut(BaseModel):
     rejected: int = 0
 
 
+class CandidateGenerateIn(BaseModel):
+    """生成候选入参：可携带页面上最新修改的源命令，先落库再生成。"""
+
+    source_text: list[str] | None = None
+
+
+class ReviewDecisionIn(BaseModel):
+    """审核处置入参：采纳（可带页面最新编辑的源/目标命令与沉淀候选）或拒绝。"""
+
+    action: Literal["accepted", "rejected"]
+    source_text: list[str] | None = None
+    target_text: list[str] | None = None
+    candidate_id: int | None = None
+
+
+class ReviewDecisionOut(BaseModel):
+    """审核处置出参：处置后的条目与全局统计。"""
+
+    item: ReviewItemOut
+    stats: ReviewStatsOut
+
+
+class ReviewDecisionRecordOut(BaseModel):
+    """审核记录条目：一条处置留痕及关联条目的展示信息。"""
+
+    item_hash: str
+    action: str
+    src_text: list[str] = Field(default_factory=list)
+    dest_text: list[str] | None = None
+    candidate_id: int | None = None
+    source_vendor: str = ""
+    source_model: str = ""
+    target_vendor: str = ""
+    target_model: str = ""
+    created_at: datetime
+    updated_at: datetime
+
+
+class ReviewDecisionsPageOut(BaseModel):
+    """审核记录分页出参（按处置时间倒序）。"""
+
+    items: list[ReviewDecisionRecordOut]
+    total: int
+    page: int
+    page_size: int
+
+
 class ReviewTargetOptionOut(BaseModel):
     """目的设备筛选项。"""
 

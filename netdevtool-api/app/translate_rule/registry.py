@@ -124,16 +124,21 @@ _registry_signature: tuple[tuple[str, int], ...] | None = None
 
 
 def _supplements_signature(base_dir: Path) -> tuple[tuple[str, int], ...]:
-    """补充知识库目录签名：文件路径 + 修改时间，用于热重载判断。"""
-    supplements_dir = base_dir / "supplements"
-    if not supplements_dir.is_dir():
-        return ()
+    """知识库目录签名：补充库 + 厂商实现的文件路径 + 修改时间，用于热重载判断。
+
+    vendors 也要纳入：审核采纳会把厂商 yaml 的 verified 翻转为 true，
+    需要触发重建才能立即生效。
+    """
     signature: list[tuple[str, int]] = []
-    for path in supplements_dir.rglob("*.yaml"):
-        try:
-            signature.append((path.as_posix(), path.stat().st_mtime_ns))
-        except OSError:
+    for sub in ("vendors", "supplements"):
+        root = base_dir / sub
+        if not root.is_dir():
             continue
+        for path in root.rglob("*.yaml"):
+            try:
+                signature.append((path.as_posix(), path.stat().st_mtime_ns))
+            except OSError:
+                continue
     return tuple(sorted(signature))
 
 

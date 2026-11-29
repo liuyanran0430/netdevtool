@@ -17,7 +17,6 @@ from app.models.chat import (
 from app.models.device import Device, DeviceType
 from app.models.gap import (
     CandidateStatus,
-    Supplement,
     SupplementCandidate,
 )
 from app.models.knowledge import (
@@ -61,7 +60,6 @@ __all__ = [
     "KnowledgeDocumentStatus",
     "KnowledgeDocumentStage",
     "CandidateStatus",
-    "Supplement",
     "SupplementCandidate",
     "KnowledgeBaseChunkingMode",
     "KnowledgeBaseIndexingMode",
@@ -71,7 +69,6 @@ __all__ = [
     "ReviewItemType",
     "ReviewStatus",
     "SupplementCandidate",
-    "SupplementCandidateStatus",
     "TranslationTask",
     "TranslationTaskStatus",
     "User",

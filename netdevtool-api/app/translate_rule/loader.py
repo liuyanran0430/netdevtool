@@ -308,19 +308,33 @@ def _register_supplement_entry(
 
     source = entry.source
     parameters: dict[str, ParameterSpec] = dict(source.parameters)
-    missing = extract_placeholders(source.command)
+    missing: set[str] = set()
+    for template in source.command:
+        missing |= extract_placeholders(template)
     for template in source.view_path:
         missing |= extract_placeholders(template)
     missing -= set(parameters)
     if missing:
         skipped.append(f"supplements: {entity_id} 使用了未定义参数 {sorted(missing)}")
         return
+    # 目标命令引用的参数同样必须已定义，否则渲染时无法取值
+    missing_target: set[str] = set()
+    for template in [*entry.target.view_path, *entry.target.command]:
+        missing_target |= extract_placeholders(template)
+    missing_target -= set(parameters)
+    if missing_target:
+        skipped.append(
+            f"supplements: {entity_id} 目标命令使用未定义参数 {sorted(missing_target)}"
+        )
+        return
 
     entities[entity_id] = EntitySpec(
         id=entity_id,
-        description=f"补充知识库：{source.command}",
+        description=f"补充知识库：{source.command[0]}",
         parameters=parameters,
     )
+    # 每条成员命令独立成段（共享视图）：源侧逐行匹配、目标侧逐行渲染，
+    # 避免单段多行时实例间参数交叉（如 uplink 行用到 downlink 行的参数值）
     source_impl = Implementation(
         entity_id=entity_id,
         vendor=source.vendor,
@@ -331,8 +345,9 @@ def _register_supplement_entry(
         segments=[
             SegmentSpec(
                 path=list(source.view_path),
-                lines=[LineSpec(text=source.command)],
+                lines=[LineSpec(text=line)],
             )
+            for line in source.command
         ],
         verified=True,
         origin="supplement",
@@ -352,11 +367,12 @@ def _register_supplement_entry(
                 path=list(target.view_path),
                 lines=[
                     LineSpec(
-                        text=target.command,
-                        negative_text=target.negative_command,
+                        text=line,
+                        negative_text=target.negative_command if index == 0 else None,
                     )
                 ],
             )
+            for index, line in enumerate(target.command)
         ],
         pre_commands=list(target.pre_commands),
         verified=True,

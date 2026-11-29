@@ -55,3 +55,11 @@ export function writeCommandDraft(itemHash: string, source: string, target: stri
   }
   writeAll(all)
 }
+
+/** 删除某条目的命令草稿（条目被处置移出列表后调用） */
+export function removeCommandDraft(itemHash: string) {
+  const all = readAll()
+  if (!(itemHash in all)) return
+  delete all[itemHash]
+  writeAll(all)
+}

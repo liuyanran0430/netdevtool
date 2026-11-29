@@ -20,7 +20,6 @@ from app.models.device import DeviceType
 __all__ = [
     "CandidateStatus",
     "SupplementCandidate",
-    "Supplement",
 ]
 
 class CandidateStatus(str, Enum):
@@ -75,10 +74,3 @@ class SupplementCandidate(Base):
         server_default=func.now(),
         onupdate=func.now(),
     )
-
-class Supplement(Base):
-    """补充知识库表"""
-
-    __tablename__ = "supplements"
-
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)

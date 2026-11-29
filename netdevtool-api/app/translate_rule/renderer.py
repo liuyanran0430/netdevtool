@@ -9,6 +9,7 @@ from app.translate_rule.models import (
     Implementation,
     ParameterType,
     PreCommand,
+    SegmentSpec,
     ValueFormat,
     VendorProfile,
     split_optional_chunks,
@@ -77,6 +78,8 @@ class RenderWarning:
     message: str
     code: str = "unknown"
     severity: str = "warn"
+    # 关联实体 id：供前端把人工处理状态与告警关联（invalid_param 扩展整段用）
+    entity_id: str | None = None
 
 
 @dataclass
@@ -240,11 +243,29 @@ class Renderer:
         if self._profile.auto_close_views and current_view_path:
             self._emit(output, RenderedLines(self._profile.view_return, TONE_MUTED))
 
+        self._expand_invalid_warnings(output)
+
         output.summary = {
             "total": len(output.lines),
             "duration_ms": duration_ms,
         }
         return output
+
+    def _expand_invalid_warnings(self, output: TranslationOutput) -> None:
+        """参数校验失败的告警锚定整段：并入该实体全部实例的源行（含视图头行）。
+
+        实例级告警只在渲染时已知自身行号，而同实体的其他成员行可能在其后
+        才处理；渲染结束后 entity_targets 已聚合全部归属行，此处统一扩展。
+        """
+        for index, warning in enumerate(output.warnings):
+            if warning.code != "invalid_param" or warning.entity_id is None:
+                continue
+            target = output.entity_targets.get(warning.entity_id)
+            if target is None:
+                continue
+            merged = tuple(sorted(set(warning.no) | set(target.source_nos)))
+            if merged != warning.no:
+                output.warnings[index] = replace(warning, no=merged)
 
     def _render_entity(
         self,
@@ -288,7 +309,14 @@ class Renderer:
             )
             return current_view_path, False
 
-        prepared, errors = self._prepare_parameters(spec, implementation, entity, output)
+        # 实例记录了命中的 segment（补充知识库一行一段）时只渲染/校验该段，
+        # 避免多成员行实体参数交叉（uplink 行渲染进 downlink 实例的参数）
+        segments = implementation.segments
+        if entity.segment_index is not None and 0 <= entity.segment_index < len(segments):
+            segments = [segments[entity.segment_index]]
+        prepared, errors = self._prepare_parameters(
+            spec, implementation, entity, output, segments
+        )
         if errors:
             return current_view_path, self._invalid_entity(output, entity, errors)
         tone = self._entity_tone(output, entity, implementation)
@@ -310,10 +338,10 @@ class Renderer:
 
         if entity.negative:
             return self._render_negative(
-                output, entity, implementation, prepared, current_view_path, tone
+                output, entity, implementation, prepared, current_view_path, tone, segments
             )
 
-        candidates, errors = self._expand_candidates(implementation, prepared)
+        candidates, errors = self._expand_candidates(segments, prepared)
         pre_texts, pre_errors = self._pre_command_texts(implementation, prepared.params)
         errors.extend(pre_errors)
         if errors:
@@ -378,29 +406,43 @@ class Renderer:
         implementation: Implementation,
         entity: ParsedEntity,
         output: TranslationOutput,
+        segments: list[SegmentSpec] | None = None,
     ) -> tuple[_PreparedParams, list[str]]:
+        if segments is None:
+            segments = implementation.segments
         collection_fields = {
             name for fields in spec.collections.values() for name in fields
         }
         scalar_fields = set(spec.parameters) - collection_fields
+        # 实例命中特定 segment 时只校验该段目标模板引用的参数：
+        # 多成员行实体各实例只携带本行参数，全量校验会误报缺参
+        fields = scalar_fields
+        if entity.segment_index is not None and 0 <= entity.segment_index < len(segments):
+            segment = segments[entity.segment_index]
+            referenced = {
+                name
+                for template in [*segment.path, *(line.text for line in segment.lines)]
+                for name in PLACEHOLDER_RE.findall(template)
+            }
+            fields = scalar_fields & referenced
         params = _apply_param_defaults(
             spec,
             entity.params,
             entity.source_no,
             entity.entity_id,
             output,
-            fields=scalar_fields,
+            fields=fields,
         )
         errors = _validate_parameters(
             spec,
             params,
             allow_missing=entity.negative,
-            fields=scalar_fields,
+            fields=fields,
         )
         prepared = _PreparedParams(params={}, collections={})
         required_collections = {
             item.each
-            for segment in implementation.segments
+            for segment in segments
             for item in [segment, *segment.lines]
             if item.each
         }
@@ -472,11 +514,11 @@ class Renderer:
             prepared.collections[collection] = [map_params(record) for record in records]
 
     def _expand_candidates(
-        self, implementation: Implementation, prepared: _PreparedParams
+        self, segments: list[SegmentSpec], prepared: _PreparedParams
     ) -> tuple[list[_CandidateSegment], list[str]]:
         candidates: list[_CandidateSegment] = []
         errors: list[str] = []
-        for segment in implementation.segments:
+        for segment in segments:
             segment_records = (
                 prepared.collections.get(segment.each, []) if segment.each else [{}]
             )
@@ -608,9 +650,10 @@ class Renderer:
         prepared: _PreparedParams,
         current_view_path: list[str],
         tone: str,
+        segments: list[SegmentSpec] | None = None,
     ) -> tuple[list[str], bool]:
         options: list[tuple[list[str], str]] = []
-        for segment in implementation.segments:
+        for segment in segments if segments is not None else implementation.segments:
             if not segment.lines:
                 if entity.negative_each is None and segment.each is None and segment.path:
                     path = self._relative_views(segment.path)
@@ -680,7 +723,13 @@ class Renderer:
             entity,
         )
         output.warnings.append(
-            RenderWarning(_warning_nos(entity), message, "invalid_param", "error")
+            RenderWarning(
+                _warning_nos(entity),
+                message,
+                "invalid_param",
+                "error",
+                entity_id=entity.entity_id,
+            )
         )
         return False
 
@@ -699,10 +748,12 @@ class Renderer:
             if source_impl is not None and not source_impl.verified:
                 tone = _degrade(tone, TONE_WARN)
         if implementation.origin == "supplement":
-            tone = TONE_SUCCESS
+            # 补充条目结果未经验证：源/目标两侧都以 warn 呈现，提示人工确认
+            tone = TONE_WARN
             output.warnings.append(
                 RenderWarning(
-                    _warning_nos(entity),
+                    # 补充条目整段命中（含视图头行），告警锚定全部关联行
+                    tuple(sorted(set(entity.source_nos))),
                     f"{entity.entity_id}：命中补充知识库，结果未经验证",
                     "supplement_applied",
                     "warn",
