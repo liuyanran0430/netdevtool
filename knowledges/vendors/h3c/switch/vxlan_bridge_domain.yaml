@@ -9,7 +9,7 @@ pre_commands:
   - view: system-view
     command: "l2vpn enable"
 segments:
-  - path: ["vsi {bd_id}"]
+  - path: ["vsi {vsi_name}"]
     lines:
       - text: "vxlan {vni}"
 verified: true

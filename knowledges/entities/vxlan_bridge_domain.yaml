@@ -14,10 +14,11 @@ parameters:
     range: [1, 16777215]
     required: true
     note: "VXLAN 网络标识，同一 VNI 在各 VTEP 上代表同一个二层域"
-  bd_name:
+  vsi_name:
     type: string
     required: false
-    note: "二层域名称；华三以 VSI 名称组织二层域，源配置未提供时需人工补充"
+    default: "vsi{vni}"
+    note: "华三 VSI name；仅华三以 vsi 组织 VXLAN 时使用"
 semantic_notes:
   - "华为 CE 系列先创建 bridge-domain，再在 BD 视图内使用 vxlan vni 绑定 VNI"
   - "BD 与 VNI 为一对一映射；同一 VNI 在不同 VTEP 上需绑定相同 BD 号才能互通"

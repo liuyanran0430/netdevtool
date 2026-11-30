@@ -671,6 +671,24 @@ const TONE_FALLBACK: Record<string, string> = {
   focus: '视图/退出等自动补全命令，无需复核',
 }
 
+// 副标题拼接：连续同一实体前缀的告警只显示一次实体名，避免整段重复
+const joinWarningMessages = (messages: string[]): string => {
+  const parts: string[] = []
+  let lastPrefix: string | null = null
+  for (const message of messages) {
+    const sep = message.indexOf('：')
+    const prefix = sep > 0 ? message.slice(0, sep) : null
+    const rest = prefix != null ? message.slice(sep + 1) : message
+    if (prefix != null && prefix === lastPrefix) {
+      parts[parts.length - 1] += `；${rest}`
+    } else {
+      parts.push(prefix != null ? message : rest)
+      lastPrefix = prefix
+    }
+  }
+  return parts.join('；')
+}
+
 interface ConfigPanelProps {
   variant: 'source' | 'target'
   sourceVendor?: string
@@ -919,7 +937,10 @@ function ConfigPanel({
             </span>
             {detail.tag ? <StatusTag tone={detail.tag.tone}>{detail.tag.text}</StatusTag> : null}
           </div>
-          <p className="mt-1.5 truncate text-[11px] leading-[1.6] text-ink-500">
+          <p
+            className="mt-1.5 truncate text-[11px] leading-[1.6] text-ink-500"
+            title={detail.description}
+          >
             {detail.description}
           </p>
         </div>
@@ -1984,7 +2005,7 @@ export function TranslatePage() {
         ? '已人工修改并采纳，置信度标记为高'
         : '已人工采纳，置信度标记为高'
       : messages.length
-        ? messages.join('；')
+        ? joinWarningMessages(messages)
         : (TONE_FALLBACK[line.tone] ?? '无需复核')
     return {
       title: `L${index + 1} · ${line.text.trim() || '空行'}`,

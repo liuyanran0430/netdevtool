@@ -61,6 +61,9 @@ class ParsedEntity:
     # 命中的 segment 在实现内的下标（补充知识库一行一段时定位渲染目标）；
     # 核心层实例未记录时为 None，渲染保持原有全段展开行为
     segment_index: int | None = None
+    # 渲染期生成的实例键：同实体多实例（如多个 bridge-domain）时为
+    # "{entity_id}#{序号}"，单实例与 entity_id 相同；联动元数据按实例隔离
+    instance_key: str = ""
 
     @property
     def source_no(self) -> int:
@@ -463,7 +466,8 @@ class SourceParser:
                 )
             )
 
-        # 完整段头存在、但没有任何成员或段头实体命中时，不作为已识别视图吞掉。
+        # 完整段头存在、但没有任何成员或段头实体命中时，不作为已识别视图吞掉；
+        # _bind_entity 会把实体绑定到整条视图栈，栈上有实体即视为段头被真实使用。
         for entry in view_entries:
             line = document.lines[entry.line_index]
             if line.kind != "view":
@@ -473,7 +477,7 @@ class SourceParser:
                     entry, line, document, groups, add_issue
                 )
                 continue
-            if entry.rules:
+            if entry.rules and not entry.entities:
                 line.kind = "other"
                 line.view = _view_type(entry.template)
 
@@ -819,7 +823,10 @@ class SourceParser:
                 view,
                 source_nos=[no],
                 command_nos=[no],
-                segment_index=rule.index,
+                # 补充层一行一段，按命中段渲染；核心层渲染目标实现全部段
+                segment_index=rule.index
+                if rule.implementation.origin == "supplement"
+                else None,
             )
             groups[group_key] = entity
             document.entities.append(entity)
@@ -872,12 +879,32 @@ class SourceParser:
                 index, merged = compatible[0]
                 records[index] = merged
                 return
+            if len(compatible) > 1 and len(record) == 1:
+                # 单字段部分记录可同时补全多条互补记录：一个 VNI 对多个远端是静态
+                # VXLAN 的正常语义（如 tunnel 行的 {vni} 补全多条 destination 记录）
+                for index, merged in compatible:
+                    records[index] = merged
+                return
             if len(compatible) > 1:
                 add_issue(
                     no,
                     "ambiguous_collection",
                     f"{entity.entity_id}：集合 {collection} 无法唯一关联字段，未自动组合",
                 )
+                records.append(record)
+                return
+            # 无互补部分记录时，从已有完整记录借取值唯一的字段补全自己
+            # （同一条隧道的多条 destination 共享同一 vni）
+            for name in fields:
+                if name in record:
+                    continue
+                values = {
+                    previous[name]
+                    for previous in records
+                    if len(previous) == len(fields)
+                }
+                if len(values) == 1:
+                    record[name] = next(iter(values))
         records.append(record)
 
     @staticmethod

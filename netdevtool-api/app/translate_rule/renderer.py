@@ -112,6 +112,26 @@ class _PreparedParams:
     intf_unmapped: bool = False
 
 
+@dataclass
+class _PreparedEntity:
+    """单个实体渲染前的全部准备产物：候选段、前置命令与缓冲的告警/错误。"""
+
+    entity: ParsedEntity
+    unsupported: bool = False
+    invalid: bool = False
+    implementation: Implementation | None = None
+    segments: list[SegmentSpec] = field(default_factory=list)
+    prepared: _PreparedParams | None = None
+    candidates: list[_CandidateSegment] = field(default_factory=list)
+    # 跨实体去重跳过的候选下标（保持原下标以便映射回覆盖候选）
+    skipped_candidates: set[int] = field(default_factory=set)
+    # 候选下标 → 渲染后占用的输出行区间 [start, end)，供映射挂载
+    candidate_line_ranges: dict[int, tuple[int, int]] = field(default_factory=dict)
+    pre_texts: tuple[list[tuple[PreCommand, str]], list[str]] | None = None
+    errors: list[str] = field(default_factory=list)
+    warnings: list[RenderWarning] = field(default_factory=list)
+
+
 class Renderer:
     """把段级解析结果渲染为目标厂商命令。"""
 
@@ -138,25 +158,27 @@ class Renderer:
         self._last_entity: ParsedEntity | None = None
         # 已报过接口映射告警的目标接口名，每个接口只报一条
         self._intf_notified: set[str] = set()
-        # 预创建所有实体的联动元数据；渲染过程中 target_line_indices 逐步填充。
-        # 否定行等会创建同 ID 的独立实体，这里按 entity_id 合并归属取并集，
-        # 使否定行与正向行联动到同一实体，避免后者覆盖前者的归属
+        # 为多实例实体生成实例键（如两个 bridge-domain），联动元数据按实例隔离；
+        # 单实例保持原 entity_id，兼容既有告警关联与前端展示
+        counts: dict[str, int] = {}
         for entity in document.entities:
-            existing = output.entity_targets.get(entity.entity_id)
-            if existing is None:
-                output.entity_targets[entity.entity_id] = EntityTarget(
-                    entity_id=entity.entity_id,
-                    source_nos=tuple(entity.source_nos),
-                    command_nos=tuple(entity.command_nos),
-                )
+            counts[entity.entity_id] = counts.get(entity.entity_id, 0) + 1
+        ordinals: dict[str, int] = {}
+        for entity in document.entities:
+            if counts[entity.entity_id] > 1:
+                ordinals[entity.entity_id] = ordinals.get(entity.entity_id, 0) + 1
+                entity.instance_key = f"{entity.entity_id}#{ordinals[entity.entity_id]}"
             else:
-                merged_nos = sorted(set(existing.source_nos) | set(entity.source_nos))
-                merged_cmds = sorted(set(existing.command_nos) | set(entity.command_nos))
-                output.entity_targets[entity.entity_id] = replace(
-                    existing,
-                    source_nos=tuple(merged_nos),
-                    command_nos=tuple(merged_cmds),
-                )
+                entity.instance_key = entity.entity_id
+        # 预创建所有实体的联动元数据；渲染过程中 target_line_indices 逐步填充。
+        # 否定行等会创建独立实体实例，各自维护归属；共享视图行按候选覆盖挂载
+        for entity in document.entities:
+            key = entity.instance_key or entity.entity_id
+            output.entity_targets[key] = EntityTarget(
+                entity_id=key,
+                source_nos=tuple(entity.source_nos),
+                command_nos=tuple(entity.command_nos),
+            )
         output.meta = {
             "source": {"vendor": self._source_vendor, "device_type": self._source_device_type},
             "target": {"vendor": self._target_vendor, "device_type": self._target_device_type},
@@ -169,9 +191,12 @@ class Renderer:
         current_view_path: list[str] = []
         emitted: set[tuple[tuple[str, ...], str]] = set()
         pre_emitted: set[tuple[tuple[str, ...], str]] = set()
-        entities_by_source: dict[int, list[ParsedEntity]] = {}
-        for entity in document.entities:
-            entities_by_source.setdefault(entity.source_no, []).append(entity)
+        entities_by_source: dict[int, list[_PreparedEntity]] = {}
+        # 全量预准备 + 跨实体候选去重（全局候选序列前缀去重）
+        all_prepared = [self._prepare_entity(entity) for entity in document.entities]
+        covered_by = self._dedup_candidates(all_prepared)
+        for entity, prepared in zip(document.entities, all_prepared):
+            entities_by_source.setdefault(entity.source_no, []).append(prepared)
 
         first_item = next(
             (item for item in document.lines if item.kind in {"command", "display", "other"}),
@@ -182,14 +207,16 @@ class Renderer:
             current_view_path = [self._root_view]
 
         for item in document.lines:
-            for entity in entities_by_source.get(item.no, []):
-                current_view_path, _ = self._render_entity(
-                    output,
-                    entity,
-                    current_view_path,
-                    emitted,
-                    pre_emitted,
-                )
+            group = entities_by_source.get(item.no)
+            if group:
+                for prepared in group:
+                    current_view_path = self._emit_entity(
+                        output,
+                        prepared,
+                        current_view_path,
+                        emitted,
+                        pre_emitted,
+                    )
 
             if item.kind in {"view", "pre", "command"}:
                 continue
@@ -245,6 +272,26 @@ class Renderer:
 
         self._expand_invalid_warnings(output)
 
+        # 被去重跳过的实体：把覆盖候选的目标行范围挂回其源行映射，保持联动
+        for skipped_idx, covering_idx, candidate_idx in covered_by:
+            covering = all_prepared[covering_idx]
+            line_range = covering.candidate_line_ranges.get(candidate_idx)
+            if line_range is None or line_range[1] <= line_range[0]:
+                continue
+            skipped = all_prepared[skipped_idx]
+            key = skipped.entity.instance_key or skipped.entity.entity_id
+            target = output.entity_targets.get(key)
+            if target is None:
+                continue
+            merged = tuple(
+                sorted(
+                    set(target.target_line_indices) | set(range(line_range[0], line_range[1]))
+                )
+            )
+            output.entity_targets[key] = replace(
+                target, target_line_indices=merged
+            )
+
         output.summary = {
             "total": len(output.lines),
             "duration_ms": duration_ms,
@@ -260,26 +307,108 @@ class Renderer:
         for index, warning in enumerate(output.warnings):
             if warning.code != "invalid_param" or warning.entity_id is None:
                 continue
-            target = output.entity_targets.get(warning.entity_id)
-            if target is None:
+            # 告警携带的是实体基础 id，需匹配其全部实例键（含 "{id}#{n}"）
+            source_nos: set[int] = set()
+            for key, target in output.entity_targets.items():
+                if key == warning.entity_id or key.startswith(f"{warning.entity_id}#"):
+                    source_nos.update(target.source_nos)
+            if not source_nos:
                 continue
-            merged = tuple(sorted(set(warning.no) | set(target.source_nos)))
+            merged = tuple(sorted(set(warning.no) | source_nos))
             if merged != warning.no:
                 output.warnings[index] = replace(warning, no=merged)
 
-    def _render_entity(
-        self,
-        output: TranslationOutput,
-        entity: ParsedEntity,
-        current_view_path: list[str],
-        emitted: set[tuple[tuple[str, ...], str]],
-        pre_emitted: set[tuple[tuple[str, ...], str]],
-    ) -> tuple[list[str], bool]:
+    def _prepare_entity(self, entity: ParsedEntity) -> _PreparedEntity:
+        """计算单个实体的候选段与前置命令，告警先缓冲不直接落盘。"""
+        result = _PreparedEntity(entity=entity)
         spec = self._registry.get_entity(entity.entity_id)
         implementation = self._registry.resolve(
             self._target_vendor, self._target_device_type, entity.entity_id
         )
         if spec is None or implementation is None or not implementation.supported:
+            result.unsupported = True
+            return result
+        if entity.invalid:
+            result.invalid = True
+            return result
+        result.implementation = implementation
+        # 实例记录了命中的 segment（补充知识库一行一段）时只渲染/校验该段，
+        # 避免多成员行实体参数交叉（uplink 行渲染进 downlink 实例的参数）
+        segments = implementation.segments
+        if entity.segment_index is not None and 0 <= entity.segment_index < len(segments):
+            segments = [segments[entity.segment_index]]
+        result.segments = segments
+        sandbox = TranslationOutput()
+        prepared, errors = self._prepare_parameters(
+            spec, implementation, entity, sandbox, segments
+        )
+        result.prepared = prepared
+        if not errors and not entity.negative:
+            candidates, expand_errors = self._expand_candidates(
+                sandbox, entity, spec, segments, prepared
+            )
+            errors.extend(expand_errors)
+            if not errors:
+                pre_texts, pre_errors = self._pre_command_texts(
+                    implementation, prepared.params
+                )
+                errors.extend(pre_errors)
+                if not errors:
+                    result.candidates = list(candidates)
+                    result.pre_texts = pre_texts
+        result.warnings.extend(sandbox.warnings)
+        if errors:
+            result.errors.extend(errors)
+        return result
+
+    @staticmethod
+    def _dedup_candidates(
+        prepared_list: list[_PreparedEntity],
+    ) -> list[tuple[int, int, int]]:
+        """跨实体候选去重（全局）：某候选的输出序列（视图路径+命令行）是其它
+        实体候选序列的前缀时跳过该候选，避免共享视图（如 vsi/vxlan）被重复输出；
+        序列相等时保留先出现的实体。返回 (被跳过实体, 覆盖实体, 覆盖候选下标)
+        列表，供渲染后把目标行映射挂回被跳过实体。"""
+        entries: list[tuple[int, int, list[str]]] = []
+        for entity_index, prepared in enumerate(prepared_list):
+            for candidate_index, candidate in enumerate(prepared.candidates):
+                entries.append(
+                    (entity_index, candidate_index, [*candidate.path, *candidate.lines])
+                )
+        covered_by: list[tuple[int, int, int]] = []
+        skip: dict[int, set[int]] = {}
+        for a, (entity_a, candidate_a, seq_a) in enumerate(entries):
+            if not seq_a:
+                continue
+            for b, (entity_b, candidate_b, seq_b) in enumerate(entries):
+                if entity_b == entity_a or not seq_b:
+                    continue
+                if seq_b[: len(seq_a)] != seq_a:
+                    continue
+                if len(seq_b) > len(seq_a) or b < a:
+                    skip.setdefault(entity_a, set()).add(candidate_a)
+                    covered_by.append((entity_a, entity_b, candidate_b))
+                    break
+        for entity_index, candidate_indices in skip.items():
+            prepared = prepared_list[entity_index]
+            if len(candidate_indices) == len(prepared.candidates):
+                # 全部候选都被覆盖：整实体视为冗余，不输出也不告警
+                prepared.skipped_candidates = set(candidate_indices)
+                prepared.warnings.clear()
+            else:
+                prepared.skipped_candidates = set(candidate_indices)
+        return covered_by
+
+    def _emit_entity(
+        self,
+        output: TranslationOutput,
+        prepared: _PreparedEntity,
+        current_view_path: list[str],
+        emitted: set[tuple[tuple[str, ...], str]],
+        pre_emitted: set[tuple[tuple[str, ...], str]],
+    ) -> list[str]:
+        entity = prepared.entity
+        if prepared.unsupported:
             self._emit(
                 output,
                 RenderedLines(
@@ -297,8 +426,8 @@ class Renderer:
                     "error",
                 )
             )
-            return current_view_path, False
-        if entity.invalid:
+            return current_view_path
+        if prepared.invalid:
             self._emit(
                 output,
                 RenderedLines(
@@ -307,23 +436,25 @@ class Renderer:
                 ),
                 entity,
             )
-            return current_view_path, False
+            return current_view_path
 
-        # 实例记录了命中的 segment（补充知识库一行一段）时只渲染/校验该段，
-        # 避免多成员行实体参数交叉（uplink 行渲染进 downlink 实例的参数）
-        segments = implementation.segments
-        if entity.segment_index is not None and 0 <= entity.segment_index < len(segments):
-            segments = [segments[entity.segment_index]]
-        prepared, errors = self._prepare_parameters(
-            spec, implementation, entity, output, segments
-        )
-        if errors:
-            return current_view_path, self._invalid_entity(output, entity, errors)
+        implementation = prepared.implementation
+        assert implementation is not None and prepared.prepared is not None
+        # 缓冲告警去重后落盘：按记录推导默认值会对同名参数产生重复提示
+        seen_warnings: set[tuple[object, ...]] = set()
+        for warning in prepared.warnings:
+            key = (warning.no, warning.message, warning.code, warning.severity)
+            if key not in seen_warnings:
+                seen_warnings.add(key)
+                output.warnings.append(warning)
+        if prepared.errors:
+            self._invalid_entity(output, entity, prepared.errors)
+            return current_view_path
         tone = self._entity_tone(output, entity, implementation)
-        if prepared.has_intf:
+        if prepared.prepared.has_intf:
             # 接口名被规则转换过，值得人工确认；告警只报一次并只锚定接口视图头行，命令行不因此降级
-            mapped = prepared.intf_mapped and not prepared.intf_unmapped
-            intf_key = prepared.params.get("intf", "")
+            mapped = prepared.prepared.intf_mapped and not prepared.prepared.intf_unmapped
+            intf_key = prepared.prepared.params.get("intf", "")
             if intf_key and intf_key not in self._intf_notified:
                 self._intf_notified.add(intf_key)
                 header_nos = tuple(sorted(set(entity.source_nos) - set(entity.command_nos)))
@@ -338,15 +469,11 @@ class Renderer:
 
         if entity.negative:
             return self._render_negative(
-                output, entity, implementation, prepared, current_view_path, tone, segments
-            )
+                output, entity, implementation, prepared.prepared, current_view_path, tone, prepared.segments
+            )[0]
 
-        candidates, errors = self._expand_candidates(segments, prepared)
-        pre_texts, pre_errors = self._pre_command_texts(implementation, prepared.params)
-        errors.extend(pre_errors)
-        if errors:
-            return current_view_path, self._invalid_entity(output, entity, errors)
-
+        assert prepared.pre_texts is not None
+        pre_texts = prepared.pre_texts
         current_view_path = self._render_scoped_pre_commands(
             output,
             entity,
@@ -358,8 +485,11 @@ class Renderer:
             tone,
         )
         local_pre_done = False
-        view_tone = TONE_WARN if prepared.has_intf else TONE_MUTED
-        for candidate in candidates:
+        view_tone = TONE_WARN if prepared.prepared.has_intf else TONE_MUTED
+        for candidate_index, candidate in enumerate(prepared.candidates):
+            if candidate_index in prepared.skipped_candidates:
+                continue
+            range_start = len(output.lines)
             target_path = [self._root_view, *candidate.path]
             current_view_path = self._sync_view_path(
                 output,
@@ -398,7 +528,11 @@ class Renderer:
                     ),
                     entity,
                 )
-        return current_view_path, bool(candidates)
+            prepared.candidate_line_ranges[candidate_index] = (
+                range_start,
+                len(output.lines),
+            )
+        return current_view_path
 
     def _prepare_parameters(
         self,
@@ -414,17 +548,18 @@ class Renderer:
             name for fields in spec.collections.values() for name in fields
         }
         scalar_fields = set(spec.parameters) - collection_fields
-        # 实例命中特定 segment 时只校验该段目标模板引用的参数：
+        # 只校验/推导目标模板真正引用的参数：目标没用的参数不填默认值也不告警，
         # 多成员行实体各实例只携带本行参数，全量校验会误报缺参
-        fields = scalar_fields
-        if entity.segment_index is not None and 0 <= entity.segment_index < len(segments):
-            segment = segments[entity.segment_index]
-            referenced = {
-                name
-                for template in [*segment.path, *(line.text for line in segment.lines)]
-                for name in PLACEHOLDER_RE.findall(template)
-            }
-            fields = scalar_fields & referenced
+        referenced = {
+            name
+            for segment in segments
+            for template in [*segment.path, *(line.text for line in segment.lines)]
+            for name in PLACEHOLDER_RE.findall(template)
+        }
+        for pre in implementation.pre_commands:
+            template = pre if isinstance(pre, str) else pre.command
+            referenced |= set(PLACEHOLDER_RE.findall(template))
+        fields = scalar_fields & referenced
         params = _apply_param_defaults(
             spec,
             entity.params,
@@ -432,6 +567,7 @@ class Renderer:
             entity.entity_id,
             output,
             fields=fields,
+            collections=entity.collections,
         )
         errors = _validate_parameters(
             spec,
@@ -514,7 +650,12 @@ class Renderer:
             prepared.collections[collection] = [map_params(record) for record in records]
 
     def _expand_candidates(
-        self, segments: list[SegmentSpec], prepared: _PreparedParams
+        self,
+        output: TranslationOutput,
+        entity: ParsedEntity,
+        spec: EntitySpec,
+        segments: list[SegmentSpec],
+        prepared: _PreparedParams,
     ) -> tuple[list[_CandidateSegment], list[str]]:
         candidates: list[_CandidateSegment] = []
         errors: list[str] = []
@@ -522,8 +663,24 @@ class Renderer:
             segment_records = (
                 prepared.collections.get(segment.each, []) if segment.each else [{}]
             )
+            # 按记录展开的段：记录上下文里仍缺失的标量参数按默认值推导
+            # （如 vsi_name ← 记录中的 vni），与标量阶段的集合推导互为补充
+            referenced = {
+                name
+                for template in [*segment.path, *(line.text for line in segment.lines)]
+                for name in PLACEHOLDER_RE.findall(template)
+            }
             for segment_record in segment_records:
-                params = {**prepared.params, **segment_record}
+                # 记录上下文里的参数本就来自集合数据，按既定规则静默推导
+                params = _apply_param_defaults(
+                    spec,
+                    {**prepared.params, **segment_record},
+                    entity.source_no,
+                    entity.entity_id,
+                    output,
+                    fields=referenced,
+                    quiet=True,
+                )
                 templates = self._relative_views(segment.path)
                 path = tuple(_render_template(template, params) for template in templates)
                 missing = sorted(
@@ -824,12 +981,13 @@ class Renderer:
         self, output: TranslationOutput, index: int, entity: ParsedEntity
     ) -> None:
         """把一条已有输出行归属给某个实体（共享视图行归并时使用）。"""
-        target = output.entity_targets.get(entity.entity_id)
+        key = entity.instance_key or entity.entity_id
+        target = output.entity_targets.get(key)
         if target is None:
             return
         indices = set(target.target_line_indices)
         indices.add(index)
-        output.entity_targets[entity.entity_id] = replace(
+        output.entity_targets[key] = replace(
             target, target_line_indices=tuple(sorted(indices))
         )
 
@@ -981,6 +1139,23 @@ def _split_vlan_groups(value: str) -> list[tuple[str, str | None]]:
     return groups
 
 
+def _infer_from_collections(
+    collections: dict[str, list[dict[str, str]]], refs: set[str]
+) -> dict[str, str]:
+    """从集合记录推断字段取值：仅当所有记录中该字段取值唯一时可用，避免猜关联。"""
+    inferred: dict[str, str] = {}
+    for name in refs:
+        values = {
+            record[name]
+            for records in collections.values()
+            for record in records
+            if name in record
+        }
+        if len(values) == 1:
+            inferred[name] = next(iter(values))
+    return inferred
+
+
 def _apply_param_defaults(
     spec: EntitySpec,
     params: dict[str, str],
@@ -989,6 +1164,8 @@ def _apply_param_defaults(
     output: TranslationOutput,
     *,
     fields: set[str] | None = None,
+    collections: dict[str, list[dict[str, str]]] | None = None,
+    quiet: bool = False,
 ) -> dict[str, str]:
     resolved = dict(params)
     for name, parameter in spec.parameters.items():
@@ -996,18 +1173,30 @@ def _apply_param_defaults(
             continue
         if name in resolved or not parameter.default:
             continue
-        value = _render_template(parameter.default, resolved)
+        context = dict(resolved)
+        # 默认值引用了集合字段（如 {vni}）时，从集合记录取唯一值参与推导
+        missing_refs = set(PLACEHOLDER_RE.findall(parameter.default)) - set(context)
+        inferred = bool(missing_refs and collections) or quiet
+        if not quiet and inferred:
+            context.update(_infer_from_collections(collections, missing_refs))
+        value = _render_template(parameter.default, context)
         if PLACEHOLDER_RE.search(value):
             continue
+        # 推导成功的集合取值一并落入标量参数，供同一实体的其它模板复用
+        for ref in missing_refs:
+            if ref in context:
+                resolved.setdefault(ref, context[ref])
         resolved[name] = value
-        output.warnings.append(
-            RenderWarning(
-                (source_no,),
-                f"{entity_id}：参数 {name} 未提供，已按默认规则填入 {value}",
-                "param_default",
-                "warn",
+        # 从集合记录推导的默认值静默处理，不产生提示告警
+        if not inferred:
+            output.warnings.append(
+                RenderWarning(
+                    (source_no,),
+                    f"{entity_id}：参数 {name} 未提供，已按默认规则填入 {value}",
+                    "param_default",
+                    "warn",
+                )
             )
-        )
     return resolved
 
 

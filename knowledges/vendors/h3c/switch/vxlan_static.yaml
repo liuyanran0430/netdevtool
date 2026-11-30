@@ -1,0 +1,31 @@
+entity_id: vxlan_static
+vendor: h3c
+device_type: switch
+product: S6800-54HF
+os: Comware V7
+supported: true
+segments:
+  - key: [tunnel_id]
+    path: ["interface tunnel {tunnel_id} mode vxlan"]
+    header_entity: true
+    lines:
+      - text: "source {source_ip}"
+      - text: "destination {peer_ip}"
+        each: peers
+  # 与 vxlan_bridge_domain 共用相同视图模板，解析时两个实现的段头/子视图共享参数；
+  # vsi_name 缺省时按记录里的 vni 推导（vsi{vni}），按 peers 记录逐 VNI 展开
+  - key: [tunnel_id]
+    each: peers
+    path: ["vsi {vsi_name}", "vxlan {vni}"]
+    lines:
+      - text: "tunnel {tunnel_id}"
+verified: true
+warnings:
+  - "Comware 每条 VXLAN 隧道仅支持一个 destination；多个远端 VTEP 需创建多条隧道，当前按 peers 逐条输出 destination，需人工确认"
+  - "VSI 名称按 VNI 自动生成（vsi<vni>），与源端真实 VSI 命名可能不一致，需人工确认"
+  - "源地址变更会导致已有 VXLAN 隧道重建，建议在维护窗口执行"
+  - "该命令为静态 VXLAN 场景；EVPN 动态隧道不需要配置，混用可能导致重复隧道"
+sources:
+  - "H3C Comware V7 VXLAN 配置：interface tunnel tunnel-number mode vxlan 创建 VXLAN 模式隧道接口"
+  - "H3C Comware V7 VXLAN 配置：隧道接口视图下 source/destination 指定本端与远端 VTEP 地址"
+  - "H3C Comware V7 VXLAN 配置：vsi 视图下 vxlan vxlan-id 关联 VNI、tunnel tunnel-number 绑定 VXLAN 隧道"

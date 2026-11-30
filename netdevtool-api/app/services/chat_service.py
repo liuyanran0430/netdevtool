@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -297,7 +298,7 @@ def _add_citations(
                 doc_id=evidence.doc_id or None,
                 file_name=evidence.file_name or None,
                 point_id=evidence.point_id or None,
-                score=evidence.score,
+                score=_normalized_relevance(evidence.score),
                 snippet=evidence.text,
             )
         )
@@ -728,15 +729,25 @@ def prepare_stream_turn(
     return prepared
 
 
+def _normalized_relevance(score: float | None) -> float | None:
+    """引用相关度归一化：rerank 原始分数可能超过 1（部分模型输出 logit），
+    超过 1 时按 sigmoid 映射到 0-1，供前端按百分比展示与存储展示一致。"""
+    if score is None:
+        return None
+    value = float(score)
+    if value > 1.0:
+        value = 1.0 / (1.0 + math.exp(-value))
+    return round(max(0.0, min(1.0, value)), 6)
+
+
 def _citations_payload(evidences: list[Any]) -> list[dict[str, Any]]:
     return [
         {
             "doc_id": getattr(item, "doc_id", None),
             "file_name": getattr(item, "file_name", None),
-            "score": (
-                float(item.score) if getattr(item, "score", None) is not None else None
-            ),
-            "snippet": getattr(item, "snippet", None),
+            "score": _normalized_relevance(getattr(item, "score", None)),
+            # 检索证据 QaEvidence 的摘要在 text 字段，兼容旧的 snippet 属性
+            "snippet": getattr(item, "text", None) or getattr(item, "snippet", None),
         }
         for item in dedupe_evidences(evidences)
     ]

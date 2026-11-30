@@ -22,6 +22,11 @@ parameters:
     format: ipv4
     required: true
     note: "远端 VTEP 的源地址，即对端 NVE 的 source 地址"
+  vsi_name:
+    type: string
+    required: false
+    default: "vsi{vni}"
+    note: "华三 VSI name；仅华三以 vsi 组织 VXLAN 时使用"
 collections:
   peers: [vni, peer_ip]
 semantic_notes:

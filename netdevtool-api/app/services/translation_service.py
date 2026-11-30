@@ -12,7 +12,6 @@ from app.database import SessionLocal
 from app.models import Device, TranslationTask, TranslationTaskStatus
 from app.repositories.device_repository import DeviceRepository
 from app.repositories.translation_repository import TranslationRepository
-from app.services import review_item_service
 from app.schemas import (
     TranslationCreate,
     TranslationEntityInfo,
@@ -24,6 +23,7 @@ from app.schemas import (
     TranslationSourceOut,
     TranslationWarning,
 )
+from app.services import review_item_service
 from app.translate_rule import get_registry, translate_config
 from app.translate_rule.parser import ParsedLine
 
@@ -202,7 +202,8 @@ def _translate(
     # 按 entity_targets 构建：每个实体的联动元数据（source_nos + target_line_indices）
     entity_list: list[TranslationEntityInfo] = []
     for entity_id, target in output.entity_targets.items():
-        spec = registry.get_entity(entity_id)
+        # 实例键（"{entity_id}#{序号}"）取基础 id 查实体定义
+        spec = registry.get_entity(entity_id.split("#")[0])
         entity_list.append(
             TranslationEntityInfo(
                 id=entity_id,
