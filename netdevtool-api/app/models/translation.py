@@ -3,7 +3,7 @@ from enum import Enum
 
 from sqlalchemy import BigInteger, DateTime, String, func
 from sqlalchemy import Enum as SAEnum
-from sqlalchemy.dialects.mysql import MEDIUMTEXT
+from sqlalchemy.dialects.mysql import BIGINT, MEDIUMTEXT
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -28,7 +28,9 @@ class TranslationTask(Base):
 
     __tablename__ = "translation_tasks"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BIGINT(unsigned=True), primary_key=True, autoincrement=True
+    )
     user_id: Mapped[int | None] = mapped_column(
         BigInteger, nullable=True, index=True, comment="创建人 users.id，存量任务为空"
     )

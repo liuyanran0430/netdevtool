@@ -37,7 +37,14 @@ def test_known_vendor_slots_and_question_are_removed(
     monkeypatch.setattr(
         qa_intent,
         "invoke_structured",
-        Mock(return_value=SimpleNamespace(payload=payload)),
+        Mock(
+            return_value=SimpleNamespace(
+                payload=payload,
+                usage=SimpleNamespace(
+                    prompt_tokens=0, completion_tokens=0, total_tokens=0
+                ),
+            )
+        ),
     )
 
     result = qa_intent.detect_intent("怎么配置？", vendor="huawei")

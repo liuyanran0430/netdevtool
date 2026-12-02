@@ -600,6 +600,7 @@ def _prepare_turn(
         history=history,
         selected_mode=mode.value,
         vendor=effective_vendor,
+        trace_id=trace_id,
     )
 
     def base(**kwargs: Any) -> PreparedTurn:

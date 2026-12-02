@@ -11,6 +11,7 @@ from app.config import settings
 from app.llm.chain import invoke_structured
 from app.llm.client import LLMError
 from app.models import ChatQuestionMode
+from app.services.ai_billing import llm_run
 
 QA_MODES: tuple[str, ...] = (
     ChatQuestionMode.command.value,
@@ -126,23 +127,28 @@ def detect_intent(
     history: list[tuple[str, str]] | None = None,
     selected_mode: str = ChatQuestionMode.unknown.value,
     vendor: str | None = None,
+    trace_id: str | None = None,
 ) -> IntentResult:
     """调用轻量模型判定意图；失败时按前端选择兜底。"""
     try:
-        call = invoke_structured(
-            _PROMPT,
-            {
-                "content": content,
-                "vendor": vendor or "all",
-                "selected_mode": selected_mode,
-                "history": _history_text(history or []),
-            },
-            IntentResult,
-            temperature=0.0,
-            timeout=30.0,
-            max_tokens=512,
-            model_name=settings.CHAT_INTENT_MODEL or settings.CHAT_QA_MODEL or None,
-        )
+        with llm_run(biz_type="chat_intent", trace_id=trace_id) as usages:
+            call = invoke_structured(
+                _PROMPT,
+                {
+                    "content": content,
+                    "vendor": vendor or "all",
+                    "selected_mode": selected_mode,
+                    "history": _history_text(history or []),
+                },
+                IntentResult,
+                temperature=0.0,
+                timeout=30.0,
+                max_tokens=512,
+                model_name=settings.CHAT_INTENT_MODEL
+                or settings.CHAT_QA_MODEL
+                or None,
+            )
+            usages.append(call.usage)
         return _strip_vendor_slots(call.payload, vendor)
     except LLMError as exc:
         return _fallback(selected_mode, str(exc))

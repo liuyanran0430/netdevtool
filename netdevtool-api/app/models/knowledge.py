@@ -70,7 +70,9 @@ class KnowledgeBase(Base):
 
     __tablename__ = "knowledge_bases"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BIGINT(unsigned=True), primary_key=True, autoincrement=True
+    )
     name: Mapped[str] = mapped_column(
         String(128), nullable=False, unique=True, comment="知识库名称"
     )

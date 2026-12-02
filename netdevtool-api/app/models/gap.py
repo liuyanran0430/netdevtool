@@ -2,12 +2,9 @@ from datetime import datetime
 from enum import Enum
 
 from sqlalchemy import (
-    JSON,
     BigInteger,
     DateTime,
     ForeignKey,
-    String,
-    UniqueConstraint,
     func,
 )
 from sqlalchemy import Enum as SAEnum
@@ -15,7 +12,6 @@ from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
-from app.models.device import DeviceType
 
 __all__ = [
     "CandidateStatus",

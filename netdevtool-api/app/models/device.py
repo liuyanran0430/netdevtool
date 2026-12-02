@@ -1,7 +1,8 @@
 from enum import Enum
 
-from sqlalchemy import BigInteger, String
 from sqlalchemy import Enum as SAEnum
+from sqlalchemy import String
+from sqlalchemy.dialects.mysql import BIGINT
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -24,7 +25,9 @@ class Device(Base):
 
     __tablename__ = "devices"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BIGINT(unsigned=True), primary_key=True, autoincrement=True
+    )
     vendor: Mapped[str] = mapped_column(String(64), nullable=False, index=True, comment="设备厂商")
     vendor_en: Mapped[str] = mapped_column(
         String(64), nullable=False, comment="设备厂商英文名（key，用于查找配置文件）"
