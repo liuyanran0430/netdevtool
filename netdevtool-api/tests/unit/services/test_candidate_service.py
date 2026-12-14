@@ -108,7 +108,10 @@ def test_generate_unknown_source_two_steps(
         ),
     )
 
-    def fake_retrieve(session, *, query, mode, vendor, trace_id=None, current_only=False):
+    def fake_retrieve(
+        session, *, query, mode, vendor, trace_id=None, current_only=False,
+        allow_rewrite=True,
+    ):
         assert vendor in {"huawei", "zte"}
         return QaRetrievalResult(evidences=[make_evidence()], top_score=0.9)
 

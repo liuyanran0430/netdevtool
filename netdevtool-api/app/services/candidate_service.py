@@ -103,6 +103,7 @@ def _retrieve_evidences(db: Session, query: str, vendor: str) -> list[QaEvidence
         mode=ChatQuestionMode.command.value,
         vendor=vendor,
         current_only=True,
+        allow_rewrite=False,
     )
     return list(result.evidences)
 

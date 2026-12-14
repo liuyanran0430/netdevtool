@@ -27,6 +27,7 @@ from app.models import (
     KnowledgeBaseType,
 )
 from app.rag.embedding import encode_dense, sparse_encode
+from app.rag.qa_rewrite import rewrite_retrieval_query
 from app.rag.qdrant_store import QdrantStore
 from app.rag.reranker import RerankError, rerank_documents
 from app.rag.schema import QA_EVIDENCE_MAX_CHARS
@@ -39,6 +40,10 @@ _RRF_K = 60
 _DEFAULT_SEMANTIC_WEIGHT = 50
 # 片段长度达到该值才按文本去重，避免把极短的通用行误合并
 _EVIDENCE_TEXT_KEY_MIN = 20
+# CRAG 式自评估：证据为空或 top_score 低于该值时触发一轮查询改写重查
+_REWRITE_TRIGGER_SCORE = 0.4
+# 这些状态下分数不可比或无检索意义，不做改写重查
+_REWRITE_SKIP_STATUSES = {"skipped", "rerank_degraded"}
 
 # 各意图类型对应的知识库类型：库级严格一一对应，决定扫描哪些库
 MODE_KB_TYPES: dict[str, set[str]] = {
@@ -147,7 +152,7 @@ def _merge_rrf(
     return sorted(deduplicated.values(), key=lambda item: item.score, reverse=True)
 
 
-def retrieve_for_qa(
+def _retrieve_once(
     db: Session,
     *,
     query: str,
@@ -156,7 +161,7 @@ def retrieve_for_qa(
     trace_id: str | None = None,
     current_only: bool = False,
 ) -> QaRetrievalResult:
-    """按意图类型检索问答证据；无知识库时返回空结果。
+    """单轮检索：按意图类型路由知识库，跨库 hybrid + RRF + rerank。
 
     `current_only=True` 时只召回 metadata.status=current 的文档版本。
     """
@@ -311,6 +316,77 @@ def retrieve_for_qa(
             top_score=evidences[0].score if evidences else 0.0,
             trace=trace,
         )
+
+
+def retrieve_for_qa(
+    db: Session,
+    *,
+    query: str,
+    mode: str,
+    vendor: str | None = None,
+    trace_id: str | None = None,
+    current_only: bool = False,
+    allow_rewrite: bool = True,
+) -> QaRetrievalResult:
+    """带 CRAG 式自评估的检索入口。
+
+    首轮结果证据为空或 top_score 低于改写触发线时，用 LLM 把查询改写为
+    术语化表达再重查一轮，取两次中 top_score 更高者。仅重查 1 轮且不嵌套，
+    改写失败或无差异时静默用首轮结果。调用方查询已是术语化表达
+    （审核候选生成、工具补查）时传 `allow_rewrite=False` 直通。
+    """
+    first = _retrieve_once(
+        db,
+        query=query,
+        mode=mode,
+        vendor=vendor,
+        trace_id=trace_id,
+        current_only=current_only,
+    )
+    trace = first.trace
+    if not allow_rewrite or trace.get("status") in _REWRITE_SKIP_STATUSES:
+        trace.setdefault("rewrite_applied", False)
+        return first
+    if first.evidences and first.top_score >= _REWRITE_TRIGGER_SCORE:
+        trace["rewrite_applied"] = False
+        return first
+
+    rewritten = rewrite_retrieval_query(
+        query, scenario="fallback", vendor=vendor, trace_id=trace_id
+    )
+    trace["rewrite_applied"] = False
+    if rewritten is None:
+        trace["rewrite_reason"] = "rewrite_unavailable"
+        return first
+
+    second = _retrieve_once(
+        db,
+        query=rewritten,
+        mode=mode,
+        vendor=vendor,
+        trace_id=trace_id,
+        current_only=current_only,
+    )
+    chosen = second if second.top_score >= first.top_score else first
+    result = QaRetrievalResult(
+        evidences=chosen.evidences,
+        top_score=chosen.top_score,
+        trace=dict(chosen.trace),
+    )
+    result.trace.update(
+        {
+            "rewrite_applied": True,
+            "rewrite_source": "fallback",
+            "rewrite_original": query,
+            "rewrite_rewritten": rewritten,
+            "rewrite_kept_original": chosen is first,
+            "attempt_scores": {
+                "original": round(first.top_score, 4),
+                "rewritten": round(second.top_score, 4),
+            },
+        }
+    )
+    return result
 
 
 def _evidence(recall: _Recall, score: float) -> QaEvidence:

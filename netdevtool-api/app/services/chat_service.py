@@ -49,6 +49,7 @@ from app.rag.qa_prompts import (
     render_evidence,
 )
 from app.rag.qa_retriever import dedupe_evidences, retrieve_for_qa
+from app.rag.qa_rewrite import rewrite_retrieval_query
 from app.rag.schema import QA_EVIDENCE_MAX_CHARS
 from app.repositories.chat_repository import ChatRepository
 from app.services.ai_billing import llm_run
@@ -635,13 +636,36 @@ def _prepare_turn(
         )
 
     _notify_stage(on_stage, STAGE_RETRIEVAL)
+    # 故障排查：口语化描述先改写为术语化查询（仅检索用，展示仍用原问题）；
+    # 已前置改写时关闭 CRAG 重查，避免双倍改写调用
+    retrieval_query = question
+    pre_rewritten = False
+    if intent.mode == ChatQuestionMode.troubleshoot.value:
+        rewritten = rewrite_retrieval_query(
+            question,
+            scenario="troubleshoot",
+            vendor=effective_vendor,
+            trace_id=trace_id,
+        )
+        if rewritten is not None:
+            retrieval_query = rewritten
+            pre_rewritten = True
     retrieval = retrieve_for_qa(
         db,
-        query=question,
+        query=retrieval_query,
         mode=intent.mode,
         vendor=effective_vendor,
         trace_id=trace_id,
+        allow_rewrite=not pre_rewritten,
     )
+    if pre_rewritten:
+        retrieval.trace.update(
+            {
+                "rewrite_source": "troubleshoot_pre",
+                "rewrite_original": question,
+                "rewrite_rewritten": retrieval_query,
+            }
+        )
 
     pending = session.pending_clarify if isinstance(session.pending_clarify, dict) else {}
     rounds = int(pending.get("round") or 0) if session.pending_clarify else 0

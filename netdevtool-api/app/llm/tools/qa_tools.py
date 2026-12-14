@@ -119,6 +119,7 @@ def build_qa_tools(
             mode=mode,
             vendor=vendor,
             trace_id=f"{trace_id}:tool",
+            allow_rewrite=False,
         )
         new_items = [
             item for item in result.evidences if _evidence_key(item) not in seen
@@ -181,6 +182,7 @@ def build_fault_tools(
             mode=ChatQuestionMode.troubleshoot.value,
             vendor=vendor,
             trace_id=f"{trace_id}:fault-tool",
+            allow_rewrite=False,
         )
         new_items = [
             item for item in result.evidences if _evidence_key(item) not in seen
